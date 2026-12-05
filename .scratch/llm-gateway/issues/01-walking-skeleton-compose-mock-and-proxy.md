@@ -4,11 +4,11 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** ready-for-human
 
-- [ ] Workspace uses Node.js 22+, TypeScript, and `pnpm`, with an integration test runner configured.
-- [ ] Single `docker compose up` boots PostgreSQL, Redis, the Mock LLM Upstream Server, and the Hono gateway with working health checks.
-- [ ] Mock LLM Upstream Server handles OpenAI-compatible chat completion requests and supports header-driven simulation of SSE streaming, configurable TTFT delay, and forced `429`/`500` responses.
-- [ ] `GET /health` returns `200 OK` when PostgreSQL and Redis are reachable and non-`200` when a required dependency is unreachable.
-- [ ] Non-streaming `POST /v1/chat/completions` proxies the request to the Mock LLM Upstream Server and returns a valid OpenAI-compatible JSON completion response.
-- [ ] Integration test runs against the live Hono HTTP server backed by real Dockerized PostgreSQL, Redis, and Mock LLM Upstream Server.
+- [x] Workspace uses Node.js 22+, TypeScript, and `pnpm`, with an integration test runner configured.
+- [x] Single `docker compose up` boots PostgreSQL, Redis, the Mock LLM Upstream Server, and the Hono gateway with working health checks.
+- [x] Mock LLM Upstream Server handles OpenAI-compatible chat completion requests and supports header-driven simulation of SSE streaming, configurable TTFT delay, and forced `429`/`500` responses.
+- [x] `GET /health` returns `200 OK` when PostgreSQL and Redis are reachable and non-`200` when a required dependency is unreachable.
+- [x] Non-streaming `POST /v1/chat/completions` proxies the request to the Mock LLM Upstream Server and returns a valid OpenAI-compatible JSON completion response.
+- [x] Integration test runs against the live Hono HTTP server backed by real Dockerized PostgreSQL, Redis, and Mock LLM Upstream Server.

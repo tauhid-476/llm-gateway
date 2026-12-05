@@ -5,6 +5,13 @@ export interface GatewayConfig {
   mockLlmBaseUrl: string;
   upstreamTimeoutMs: number;
   healthCheckTimeoutMs: number;
+  openaiApiKey?: string;
+  geminiApiKey?: string;
+}
+
+function optionalSecret(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed && trimmed.length > 0 ? trimmed : undefined;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig {
@@ -24,5 +31,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
       Number.isFinite(healthCheckTimeoutMs) && healthCheckTimeoutMs > 0
         ? healthCheckTimeoutMs
         : 1500,
+    openaiApiKey: optionalSecret(env.OPENAI_API_KEY),
+    geminiApiKey: optionalSecret(env.GEMINI_API_KEY),
   };
 }

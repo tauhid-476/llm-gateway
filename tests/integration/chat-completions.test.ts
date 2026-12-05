@@ -1,17 +1,59 @@
-import { describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createVirtualKeyRecord } from "../../apps/gateway/src/auth/virtual-keys.js";
+import { createDb, createPostgresPool, virtualKeys } from "../../apps/gateway/src/db.js";
 
 const GATEWAY_URL = process.env.GATEWAY_URL ?? "http://localhost:8080";
+const DATABASE_URL =
+  process.env.DATABASE_URL ?? "postgres://gateway:gateway@localhost:5435/llm_gateway";
 
 describe("POST /v1/chat/completions (non-streaming proxy)", () => {
+  const pool = createPostgresPool(DATABASE_URL);
+  const db = createDb(pool);
+  let virtualKeyId = "";
+  let virtualKey = "";
+
+  beforeAll(async () => {
+    const created = await createVirtualKeyRecord(db, {
+      name: "integration-chat-completions",
+    });
+    virtualKeyId = created.record.id;
+    virtualKey = created.rawKey;
+  });
+
+  afterAll(async () => {
+    if (virtualKeyId) {
+      await db.delete(virtualKeys).where(eq(virtualKeys.id, virtualKeyId));
+    }
+    await pool.end();
+  });
+
+  it("rejects unauthenticated requests with 401", async () => {
+    const response = await fetch(`${GATEWAY_URL}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "fast",
+        messages: [{ role: "user", content: "Hello?" }],
+      }),
+    });
+
+    expect(response.status).toBe(401);
+    const body = (await response.json()) as { error: { type: string; code: string } };
+    expect(body.error.type).toBe("invalid_request_error");
+    expect(body.error.code).toBe("missing_api_key");
+  });
+
   it("proxies a non-streaming request to Mock LLM and returns an OpenAI-compatible JSON completion", async () => {
     const response = await fetch(`${GATEWAY_URL}/v1/chat/completions`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
+        authorization: `Bearer ${virtualKey}`,
         "x-mock-response": "Hello from the gateway walking skeleton!",
       },
       body: JSON.stringify({
-        model: "gpt-4o-mini",
+        model: "fast",
         messages: [
           { role: "system", content: "You are a helpful assistant." },
           { role: "user", content: "Ping?" },
@@ -41,7 +83,7 @@ describe("POST /v1/chat/completions (non-streaming proxy)", () => {
     expect(body.id).toMatch(/^chatcmpl-/);
     expect(body.object).toBe("chat.completion");
     expect(typeof body.created).toBe("number");
-    expect(body.model).toBe("gpt-4o-mini");
+    expect(body.model).toBe("mock-fast");
     expect(body.choices).toHaveLength(1);
     expect(body.choices[0]).toEqual({
       index: 0,
@@ -63,11 +105,12 @@ describe("POST /v1/chat/completions (non-streaming proxy)", () => {
       method: "POST",
       headers: {
         "content-type": "application/json",
+        authorization: `Bearer ${virtualKey}`,
         "x-mock-status": "429",
         "x-mock-retry-after": "2",
       },
       body: JSON.stringify({
-        model: "gpt-4o-mini",
+        model: "fast",
         messages: [{ role: "user", content: "Hello" }],
       }),
     });
@@ -81,10 +124,11 @@ describe("POST /v1/chat/completions (non-streaming proxy)", () => {
       method: "POST",
       headers: {
         "content-type": "application/json",
+        authorization: `Bearer ${virtualKey}`,
         "x-mock-status": "500",
       },
       body: JSON.stringify({
-        model: "gpt-4o-mini",
+        model: "fast",
         messages: [{ role: "user", content: "Hello" }],
       }),
     });
@@ -97,8 +141,11 @@ describe("POST /v1/chat/completions (non-streaming proxy)", () => {
   it("rejects malformed payloads with 400", async () => {
     const response = await fetch(`${GATEWAY_URL}/v1/chat/completions`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ model: "gpt-4o-mini", messages: [] }),
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${virtualKey}`,
+      },
+      body: JSON.stringify({ model: "fast", messages: [] }),
     });
 
     expect(response.status).toBe(400);

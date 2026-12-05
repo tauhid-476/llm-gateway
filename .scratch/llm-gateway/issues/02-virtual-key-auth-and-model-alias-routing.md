@@ -4,10 +4,10 @@
 
 **Blocked by:** 01: Walking Skeleton — Docker Compose Stack, Mock LLM Server & Non-Streaming Chat Proxy
 
-**Status:** ready-for-agent
+**Status:** ready-for-human
 
-- [ ] PostgreSQL schema managed with Drizzle ORM stores virtual API keys (salted hash, non-secret prefix, and active/revoked status) and model alias routing policies.
-- [ ] Requests missing an `Authorization: Bearer <virtual-key>` header, or presenting an invalid or revoked key, are rejected with `401 Unauthorized`.
-- [ ] Valid virtual keys authenticate requests without ever exposing real upstream provider keys in responses, headers, or error payloads.
-- [ ] Requests targeting a logical model alias (e.g., `fast`, `smart`) resolve to the configured upstream provider/model; unknown aliases return an explicit OpenAI-formatted `400`/`404` error.
-- [ ] Integration test using the official OpenAI SDK (`baseURL` + virtual `apiKey`) succeeds end-to-end for valid keys and fails cleanly for invalid/revoked keys.
+- [x] PostgreSQL schema managed with Drizzle ORM stores virtual API keys (salted hash, non-secret prefix, and active/revoked status) and model alias routing policies.
+- [x] Requests missing an `Authorization: Bearer <virtual-key>` header, or presenting an invalid or revoked key, are rejected with `401 Unauthorized`.
+- [x] Valid virtual keys authenticate requests without ever exposing real upstream provider keys in responses, headers, or error payloads.
+- [x] Requests targeting a logical model alias (e.g., `fast`, `smart`) resolve to the configured upstream provider/model; unknown aliases return an explicit OpenAI-formatted `400`/`404` error.
+- [x] Integration test using the official OpenAI SDK (`baseURL` + virtual `apiKey`) succeeds end-to-end for valid keys and fails cleanly for invalid/revoked keys.

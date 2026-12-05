@@ -1,17 +1,24 @@
 import { serve } from "@hono/node-server";
 import { createGatewayApp } from "./app.js";
 import { loadConfig } from "./config.js";
-import { createPostgresPool } from "./db.js";
+import { createDb, createPostgresPool } from "./db.js";
+import { runMigrations } from "./db/migrate.js";
+import { seedDefaultAliases } from "./db/seed.js";
 import { createRedisClient } from "./redis.js";
 
 const config = loadConfig();
 const postgres = createPostgresPool(config.databaseUrl);
+const db = createDb(postgres);
 const redis = createRedisClient(config.redisUrl);
+
+await runMigrations(db);
+await seedDefaultAliases(db);
 
 const app = createGatewayApp({
   config,
   postgres,
   redis,
+  db,
 });
 
 const server = serve(

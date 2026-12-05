@@ -1,4 +1,8 @@
+import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import { Pool } from "pg";
+import * as schema from "./db/schema.js";
+
+export type GatewayDatabase = NodePgDatabase<typeof schema>;
 
 export function createPostgresPool(databaseUrl: string): Pool {
   const pool = new Pool({
@@ -14,3 +18,9 @@ export function createPostgresPool(databaseUrl: string): Pool {
 
   return pool;
 }
+
+export function createDb(pool: Pool): GatewayDatabase {
+  return drizzle(pool, { schema });
+}
+
+export * from "./db/schema.js";

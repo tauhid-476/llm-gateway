@@ -2,12 +2,13 @@ import type { Context } from "hono";
 import type { GatewayDatabase } from "../db.js";
 import { openAiError, sanitizeSecretStrings } from "../errors.js";
 import type { GatewayAuthVariables } from "../middleware/auth.js";
-import { resolveModelAlias, type ResolvedModelAlias } from "../routing/aliases.js";
 import {
-  injectStreamOptions,
-  pipeSseResponseStream,
-  type SseStreamMetrics,
-} from "../streaming/sse.js";
+  ProviderAdapterError,
+  type OpenAiChatCompletionRequest,
+  type ProviderRegistry,
+} from "../providers/index.js";
+import { resolveModelAlias, type ResolvedModelAlias } from "../routing/aliases.js";
+import { pipeSseResponseStream, type SseStreamMetrics } from "../streaming/sse.js";
 
 export interface StreamCompletionEvent extends SseStreamMetrics {
   virtualKeyId: string;
@@ -18,7 +19,7 @@ export interface StreamCompletionEvent extends SseStreamMetrics {
 
 export interface ChatRouteConfig {
   db: GatewayDatabase;
-  mockLlmBaseUrl: string;
+  providers: ProviderRegistry;
   upstreamTimeoutMs: number;
   upstreamSecrets?: Array<string | undefined>;
   fetchImpl?: typeof fetch;
@@ -34,7 +35,6 @@ interface ChatCompletionPayload {
 }
 
 export function createChatCompletionsHandler(config: ChatRouteConfig) {
-  const fetchFn = config.fetchImpl ?? fetch;
   const secrets = (config.upstreamSecrets ?? []).filter(
     (s): s is string => typeof s === "string" && s.length > 0,
   );
@@ -119,7 +119,8 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
       );
     }
 
-    if (resolved.target.provider !== "mock") {
+    const adapter = config.providers.get(resolved.target.provider);
+    if (!adapter) {
       return c.json(
         openAiError(
           `Upstream provider '${resolved.target.provider}' is not supported yet`,
@@ -130,32 +131,12 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
       );
     }
 
-    const streamHeader = c.req.header("x-mock-stream")?.toLowerCase();
-    const shouldStream =
-      streamHeader === "true"
-        ? true
-        : streamHeader === "false"
-          ? false
-          : body.stream === true;
-
-    const upstreamUrl = `${config.mockLlmBaseUrl}/v1/chat/completions`;
-    const forwardHeaders = new Headers({
-      "content-type": "application/json",
-    });
-
+    const passthroughHeaders = new Headers();
     for (const [key, value] of c.req.raw.headers.entries()) {
       const lower = key.toLowerCase();
       if (lower.startsWith("x-mock-") || lower === "x-request-id") {
-        forwardHeaders.set(key, value);
+        passthroughHeaders.set(key, value);
       }
-    }
-
-    let upstreamBody: Record<string, unknown> = {
-      ...body,
-      model: resolved.target.model,
-    };
-    if (shouldStream) {
-      upstreamBody = injectStreamOptions(upstreamBody, resolved.target.provider);
     }
 
     const virtualKey = c.get("virtualKey");
@@ -188,35 +169,22 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
     try {
       const upstreamDispatchAt = performance.now();
 
-      const upstreamResponse = await fetchFn(upstreamUrl, {
-        method: "POST",
-        headers: forwardHeaders,
-        body: JSON.stringify(upstreamBody),
+      const result = await adapter.chatCompletion({
+        targetModel: resolved.target.model,
+        body: body as OpenAiChatCompletionRequest,
+        stream: body.stream === true,
+        passthroughHeaders,
         signal: upstreamAbortController.signal,
+        fetchImpl: config.fetchImpl,
       });
 
-      const retryAfter = upstreamResponse.headers.get("retry-after");
+      const retryAfter = result.headers.get("retry-after");
       if (retryAfter) {
         c.header("Retry-After", retryAfter);
       }
 
-      const contentType = upstreamResponse.headers.get("content-type")?.toLowerCase() ?? "";
-      const isSseResponse = contentType.includes("text/event-stream");
-
-      if (upstreamResponse.ok && isSseResponse) {
-        if (!upstreamResponse.body) {
-          cleanupAbortLinks();
-          return c.json(
-            openAiError(
-              "Upstream returned an empty streaming body",
-              "server_error",
-              "upstream_invalid_response",
-            ),
-            502,
-          );
-        }
-
-        const downstreamBody = pipeSseResponseStream(upstreamResponse.body, {
+      if (result.kind === "stream") {
+        const downstreamBody = pipeSseResponseStream(result.stream, {
           upstreamDispatchAt,
           signal: upstreamAbortController.signal,
           isAborted: () =>
@@ -240,7 +208,7 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
           },
         });
 
-        return c.newResponse(downstreamBody, upstreamResponse.status as never, {
+        return c.newResponse(downstreamBody, result.status as never, {
           "Content-Type": "text/event-stream; charset=utf-8",
           "Cache-Control": "no-cache, no-transform",
           Connection: "keep-alive",
@@ -248,31 +216,24 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
         });
       }
 
-      const rawText = await upstreamResponse.text();
       cleanupAbortLinks();
-
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(rawText);
-      } catch {
-        return c.json(
-          openAiError(
-            `Upstream returned non-JSON response (status ${upstreamResponse.status})`,
-            "server_error",
-            "upstream_invalid_response",
-          ),
-          502,
-        );
-      }
-
-      const sanitizedPayload =
-        secrets.length > 0
-          ? JSON.parse(sanitizeSecretStrings(JSON.stringify(parsed), secrets))
-          : parsed;
-
-      return c.json(sanitizedPayload, upstreamResponse.status as never);
+      return c.json(result.body, result.status as never);
     } catch (err) {
       cleanupAbortLinks();
+
+      if (err instanceof ProviderAdapterError) {
+        if (err.reason === "client_abort" || clientDisconnected || c.req.raw.signal.aborted) {
+          if (err.reason !== "timeout" && !timedOut) {
+            return c.body(null, 499 as never);
+          }
+        }
+
+        if (err.retryAfter) {
+          c.header("Retry-After", err.retryAfter);
+        }
+
+        return c.json(err.toOpenAiError(), err.status as never);
+      }
 
       if (timedOut || (err instanceof DOMException && err.name === "TimeoutError")) {
         return c.json(

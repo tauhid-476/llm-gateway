@@ -10,6 +10,13 @@ export interface GatewayConfig {
   defaultMaxTokens: number;
   rateLimitWindowSeconds: number;
   promptCacheTtlSeconds: number;
+  circuitBreakerWindowMs: number;
+  circuitBreakerMinimumRequests: number;
+  circuitBreakerFailureRateThreshold: number;
+  circuitBreakerConsecutiveFailureThreshold: number;
+  circuitBreakerCooldownMs: number;
+  circuitBreakerHalfOpenMaxProbes: number;
+  circuitBreakerHalfOpenSuccessThreshold: number;
   openaiApiKey?: string;
   geminiApiKey?: string;
 }
@@ -42,6 +49,14 @@ function parseNonNegativeInt(value: string | undefined, fallback: number): numbe
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
+function parseUnitInterval(value: string | undefined, fallback: number): number {
+  if (value === undefined) {
+    return fallback;
+  }
+  const parsed = Number.parseFloat(value.trim());
+  return Number.isFinite(parsed) && parsed > 0 && parsed <= 1 ? parsed : fallback;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig {
   return {
     port: parsePositiveInt(env.PORT, 8080),
@@ -59,6 +74,25 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
     defaultMaxTokens: parsePositiveInt(env.DEFAULT_MAX_TOKENS, 1024),
     rateLimitWindowSeconds: parsePositiveInt(env.RATE_LIMIT_WINDOW_SECONDS, 60),
     promptCacheTtlSeconds: parseNonNegativeInt(env.PROMPT_CACHE_TTL_SECONDS, 3600),
+    circuitBreakerWindowMs: parsePositiveInt(env.CIRCUIT_BREAKER_WINDOW_MS, 60000),
+    circuitBreakerMinimumRequests: parsePositiveInt(env.CIRCUIT_BREAKER_MINIMUM_REQUESTS, 5),
+    circuitBreakerFailureRateThreshold: parseUnitInterval(
+      env.CIRCUIT_BREAKER_FAILURE_RATE_THRESHOLD,
+      0.5,
+    ),
+    circuitBreakerConsecutiveFailureThreshold: parsePositiveInt(
+      env.CIRCUIT_BREAKER_CONSECUTIVE_FAILURE_THRESHOLD,
+      5,
+    ),
+    circuitBreakerCooldownMs: parsePositiveInt(env.CIRCUIT_BREAKER_COOLDOWN_MS, 30000),
+    circuitBreakerHalfOpenMaxProbes: parsePositiveInt(
+      env.CIRCUIT_BREAKER_HALF_OPEN_MAX_PROBES,
+      1,
+    ),
+    circuitBreakerHalfOpenSuccessThreshold: parsePositiveInt(
+      env.CIRCUIT_BREAKER_HALF_OPEN_SUCCESS_THRESHOLD,
+      1,
+    ),
     openaiApiKey: optionalSecret(env.OPENAI_API_KEY),
     geminiApiKey: optionalSecret(env.GEMINI_API_KEY),
   };

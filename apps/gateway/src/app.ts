@@ -12,6 +12,11 @@ import {
   type RateLimitReconciliationResult,
   type RedisRateLimiter,
 } from "./ratelimit/index.js";
+import {
+  createCircuitBreakerRegistry,
+  type CircuitBreakerRegistry,
+  type CircuitStateChangeEvent,
+} from "./resilience/index.js";
 import { createChatCompletionsHandler, type StreamCompletionEvent } from "./routes/chat.js";
 import { createHealthHandler } from "./routes/health.js";
 
@@ -23,10 +28,12 @@ export interface GatewayAppDependencies {
   providers?: ProviderRegistry;
   rateLimiter?: RedisRateLimiter;
   promptCache?: PromptCache;
+  circuitBreakers?: CircuitBreakerRegistry;
   pricingOverrides?: Record<string, ModelPricing>;
   fetchImpl?: typeof fetch;
   onStreamComplete?: (event: StreamCompletionEvent) => void | Promise<void>;
   onRateLimitReconcile?: (event: RateLimitReconciliationResult) => void | Promise<void>;
+  onCircuitStateChange?: (event: CircuitStateChangeEvent) => void;
 }
 
 export function createGatewayApp(deps: GatewayAppDependencies): Hono<{
@@ -53,6 +60,18 @@ export function createGatewayApp(deps: GatewayAppDependencies): Hono<{
       redis: deps.redis,
       ttlSeconds: deps.config.promptCacheTtlSeconds,
     });
+  const circuitBreakers =
+    deps.circuitBreakers ??
+    createCircuitBreakerRegistry({
+      windowMs: deps.config.circuitBreakerWindowMs,
+      minimumRequests: deps.config.circuitBreakerMinimumRequests,
+      failureRateThreshold: deps.config.circuitBreakerFailureRateThreshold,
+      consecutiveFailureThreshold: deps.config.circuitBreakerConsecutiveFailureThreshold,
+      cooldownMs: deps.config.circuitBreakerCooldownMs,
+      halfOpenMaxProbes: deps.config.circuitBreakerHalfOpenMaxProbes,
+      halfOpenSuccessThreshold: deps.config.circuitBreakerHalfOpenSuccessThreshold,
+      onStateChange: deps.onCircuitStateChange,
+    });
 
   app.get(
     "/health",
@@ -70,6 +89,7 @@ export function createGatewayApp(deps: GatewayAppDependencies): Hono<{
     createChatCompletionsHandler({
       db,
       providers,
+      circuitBreakers,
       upstreamTimeoutMs: deps.config.upstreamTimeoutMs,
       defaultMaxTokens: deps.config.defaultMaxTokens,
       rateLimiter,

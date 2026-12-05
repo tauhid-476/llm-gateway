@@ -19,6 +19,9 @@ export interface SseStreamMetrics {
 export interface CreateSsePassthroughOptions {
   upstreamDispatchAt: number;
   now?: () => number;
+  captureChunks?: boolean;
+  maxCaptureBytes?: number;
+  onBeforeClose?: (payload: { metrics: SseStreamMetrics; rawSse: string }) => void | Promise<void>;
   onCancel?: (reason: unknown) => void;
   onComplete?: (metrics: SseStreamMetrics) => void | Promise<void>;
 }
@@ -116,6 +119,8 @@ export function createSsePassthroughTransform(options: CreateSsePassthroughOptio
 } {
   const now = options.now ?? (() => performance.now());
   const decoder = new TextDecoder("utf-8");
+  const captureChunks = options.captureChunks === true;
+  const maxCaptureBytes = Math.max(1024, options.maxCaptureBytes ?? 4 * 1024 * 1024);
 
   let lineBuffer = "";
   let ttftMs: number | null = null;
@@ -125,9 +130,17 @@ export function createSsePassthroughTransform(options: CreateSsePassthroughOptio
   let sawDone = false;
   let finalized = false;
 
-  const finalize = (completed: boolean, aborted: boolean, error?: string) => {
+  const capturedChunks: Uint8Array[] = [];
+  let capturedBytes = 0;
+  let captureOverflow = false;
+
+  const finalizeInternal = (
+    completed: boolean,
+    aborted: boolean,
+    error?: string,
+  ): SseStreamMetrics | null => {
     if (finalized) {
-      return;
+      return null;
     }
     finalized = true;
 
@@ -150,6 +163,12 @@ export function createSsePassthroughTransform(options: CreateSsePassthroughOptio
         // Ignore synchronous errors from telemetry callbacks to avoid breaking streams.
       }
     }
+
+    return metrics;
+  };
+
+  const finalize = (completed: boolean, aborted: boolean, error?: string) => {
+    finalizeInternal(completed, aborted, error);
   };
 
   const processLine = (rawLine: string) => {
@@ -199,6 +218,16 @@ export function createSsePassthroughTransform(options: CreateSsePassthroughOptio
       // Forward raw upstream bytes immediately without buffering SSE frames.
       controller.enqueue(chunk);
 
+      if (captureChunks && !captureOverflow) {
+        if (capturedBytes + chunk.byteLength <= maxCaptureBytes) {
+          capturedChunks.push(chunk);
+          capturedBytes += chunk.byteLength;
+        } else {
+          captureOverflow = true;
+          capturedChunks.length = 0;
+        }
+      }
+
       lineBuffer += decoder.decode(chunk, { stream: true });
       let newlineIndex = lineBuffer.indexOf("\n");
       while (newlineIndex !== -1) {
@@ -208,17 +237,39 @@ export function createSsePassthroughTransform(options: CreateSsePassthroughOptio
         newlineIndex = lineBuffer.indexOf("\n");
       }
     },
-    flush() {
+    async flush() {
       lineBuffer += decoder.decode();
       if (lineBuffer.length > 0) {
         processLine(lineBuffer);
         lineBuffer = "";
       }
-      finalize(true, false);
+      const metrics = finalizeInternal(true, false);
+
+      if (
+        options.onBeforeClose &&
+        captureChunks &&
+        !captureOverflow &&
+        metrics &&
+        metrics.completed &&
+        !metrics.aborted &&
+        metrics.sawDone &&
+        metrics.chunkCount > 0
+      ) {
+        const rawSse = Buffer.concat(capturedChunks).toString("utf8");
+        capturedChunks.length = 0;
+        try {
+          await options.onBeforeClose({ metrics, rawSse });
+        } catch {
+          // Ignore cache persistence errors so completed streams never fail at EOF.
+        }
+      } else {
+        capturedChunks.length = 0;
+      }
     },
     cancel(reason) {
+      capturedChunks.length = 0;
       options.onCancel?.(reason);
-      finalize(false, true);
+      finalizeInternal(false, true);
     },
   });
 

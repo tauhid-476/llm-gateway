@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import type { Redis } from "ioredis";
 import type { Pool } from "pg";
+import { createRedisPromptCache, type PromptCache } from "./cache/index.js";
 import type { GatewayConfig } from "./config.js";
 import { createDb, type GatewayDatabase } from "./db.js";
 import { createVirtualKeyAuthMiddleware, type GatewayAuthVariables } from "./middleware/auth.js";
@@ -17,10 +18,11 @@ import { createHealthHandler } from "./routes/health.js";
 export interface GatewayAppDependencies {
   config: GatewayConfig;
   postgres: Pool;
-  redis: Pick<Redis, "ping" | "status" | "eval" | "evalsha" | "get" | "hgetall">;
+  redis: Pick<Redis, "ping" | "status" | "eval" | "evalsha" | "get" | "set" | "hgetall">;
   db?: GatewayDatabase;
   providers?: ProviderRegistry;
   rateLimiter?: RedisRateLimiter;
+  promptCache?: PromptCache;
   pricingOverrides?: Record<string, ModelPricing>;
   fetchImpl?: typeof fetch;
   onStreamComplete?: (event: StreamCompletionEvent) => void | Promise<void>;
@@ -45,6 +47,12 @@ export function createGatewayApp(deps: GatewayAppDependencies): Hono<{
       windowSeconds: deps.config.rateLimitWindowSeconds,
       onReconcile: deps.onRateLimitReconcile,
     });
+  const promptCache =
+    deps.promptCache ??
+    createRedisPromptCache({
+      redis: deps.redis,
+      ttlSeconds: deps.config.promptCacheTtlSeconds,
+    });
 
   app.get(
     "/health",
@@ -65,6 +73,7 @@ export function createGatewayApp(deps: GatewayAppDependencies): Hono<{
       upstreamTimeoutMs: deps.config.upstreamTimeoutMs,
       defaultMaxTokens: deps.config.defaultMaxTokens,
       rateLimiter,
+      promptCache,
       pricingOverrides: deps.pricingOverrides,
       upstreamSecrets: [deps.config.openaiApiKey, deps.config.geminiApiKey],
       fetchImpl: deps.fetchImpl,

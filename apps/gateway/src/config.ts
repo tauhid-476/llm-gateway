@@ -9,6 +9,7 @@ export interface GatewayConfig {
   healthCheckTimeoutMs: number;
   defaultMaxTokens: number;
   rateLimitWindowSeconds: number;
+  promptCacheTtlSeconds: number;
   openaiApiKey?: string;
   geminiApiKey?: string;
 }
@@ -29,6 +30,18 @@ function parsePositiveInt(value: string | undefined, fallback: number): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+function parseNonNegativeInt(value: string | undefined, fallback: number): number {
+  if (value === undefined) {
+    return fallback;
+  }
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return fallback;
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig {
   return {
     port: parsePositiveInt(env.PORT, 8080),
@@ -45,6 +58,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
     healthCheckTimeoutMs: parsePositiveInt(env.HEALTH_CHECK_TIMEOUT_MS, 1500),
     defaultMaxTokens: parsePositiveInt(env.DEFAULT_MAX_TOKENS, 1024),
     rateLimitWindowSeconds: parsePositiveInt(env.RATE_LIMIT_WINDOW_SECONDS, 60),
+    promptCacheTtlSeconds: parseNonNegativeInt(env.PROMPT_CACHE_TTL_SECONDS, 3600),
     openaiApiKey: optionalSecret(env.OPENAI_API_KEY),
     geminiApiKey: optionalSecret(env.GEMINI_API_KEY),
   };

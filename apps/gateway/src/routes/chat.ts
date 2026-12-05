@@ -1,4 +1,5 @@
 import type { Context } from "hono";
+import { createReplaySseStream, type PromptCache } from "../cache/index.js";
 import type { GatewayDatabase } from "../db.js";
 import { openAiError, sanitizeSecretStrings } from "../errors.js";
 import type { GatewayAuthVariables } from "../middleware/auth.js";
@@ -32,6 +33,7 @@ export interface ChatRouteConfig {
   upstreamTimeoutMs: number;
   defaultMaxTokens?: number;
   rateLimiter?: RedisRateLimiter;
+  promptCache?: PromptCache;
   pricingOverrides?: Record<string, ModelPricing>;
   upstreamSecrets?: Array<string | undefined>;
   fetchImpl?: typeof fetch;
@@ -157,6 +159,35 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
 
     const virtualKey = c.get("virtualKey");
     const requestPayload = body as OpenAiChatCompletionRequest;
+
+    const cacheKey =
+      config.promptCache && config.promptCache.isEligible(requestPayload)
+        ? config.promptCache.buildKey(resolved.alias, requestPayload)
+        : null;
+
+    if (cacheKey && config.promptCache) {
+      try {
+        const cached = await config.promptCache.get(cacheKey);
+        if (cached) {
+          if (cached.kind === "stream") {
+            const replayStream = createReplaySseStream(cached.rawSse);
+            return c.newResponse(replayStream, cached.status as never, {
+              "Content-Type": "text/event-stream; charset=utf-8",
+              "Cache-Control": "no-cache, no-transform",
+              Connection: "keep-alive",
+              "X-Accel-Buffering": "no",
+              "X-Gateway-Cache": "HIT",
+            });
+          }
+
+          c.header("X-Gateway-Cache", "HIT");
+          return c.json(cached.body, cached.status as never);
+        }
+      } catch (err) {
+        console.error("[gateway:cache] cache lookup failed, bypassing:", err);
+      }
+    }
+
     const estimate = estimateRequestConsumption({
       request: requestPayload,
       provider: resolved.target.provider,
@@ -176,6 +207,7 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
 
         if (!admission.allowed) {
           c.header("Retry-After", String(admission.retryAfterSeconds));
+          c.header("X-Gateway-Cache", "MISS");
           return c.json(
             openAiError(
               formatRateLimitMessage(admission.reason, admission.retryAfterSeconds),
@@ -189,6 +221,7 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
         reservation = admission.reservation;
       } catch (err) {
         console.error("[gateway:ratelimit] admission check failed:", err);
+        c.header("X-Gateway-Cache", "MISS");
         return c.json(
           openAiError(
             "Rate limiter service is temporarily unavailable",
@@ -266,9 +299,29 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
       }
 
       if (result.kind === "stream") {
+        const promptCache = config.promptCache;
+        const shouldPersistStream =
+          Boolean(cacheKey && promptCache) && result.status >= 200 && result.status < 300;
+
         const downstreamBody = pipeSseResponseStream(result.stream, {
           upstreamDispatchAt,
           signal: upstreamAbortController.signal,
+          captureChunks: shouldPersistStream,
+          onBeforeClose:
+            shouldPersistStream && cacheKey && promptCache
+              ? async ({ rawSse }) => {
+                  try {
+                    await promptCache.set(cacheKey, {
+                      kind: "stream",
+                      status: result.status,
+                      rawSse,
+                      cachedAt: new Date().toISOString(),
+                    });
+                  } catch (err) {
+                    console.error("[gateway:cache] failed to persist stream response:", err);
+                  }
+                }
+              : undefined,
           isAborted: () =>
             !timedOut &&
             (clientDisconnected ||
@@ -314,15 +367,34 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
           },
         });
 
-        return c.newResponse(downstreamBody, result.status as never, {
+        const sseHeaders: Record<string, string> = {
           "Content-Type": "text/event-stream; charset=utf-8",
           "Cache-Control": "no-cache, no-transform",
           Connection: "keep-alive",
           "X-Accel-Buffering": "no",
-        });
+          "X-Gateway-Cache": "MISS",
+        };
+        if (retryAfter) {
+          sseHeaders["Retry-After"] = retryAfter;
+        }
+
+        return c.newResponse(downstreamBody, result.status as never, sseHeaders);
       }
 
       cleanupAbortLinks();
+
+      if (cacheKey && config.promptCache && result.status >= 200 && result.status < 300) {
+        try {
+          await config.promptCache.set(cacheKey, {
+            kind: "json",
+            status: result.status,
+            body: result.body,
+            cachedAt: new Date().toISOString(),
+          });
+        } catch (err) {
+          console.error("[gateway:cache] failed to persist json response:", err);
+        }
+      }
 
       if (reservation) {
         const actualPromptTokens = result.usage?.prompt_tokens ?? estimate.estimatedPromptTokens;
@@ -338,6 +410,7 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
         scheduleReconcile(actualTotalTokens, actualCostNanodollars);
       }
 
+      c.header("X-Gateway-Cache", "MISS");
       return c.json(result.body, result.status as never);
     } catch (err) {
       cleanupAbortLinks();
@@ -354,10 +427,12 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
           c.header("Retry-After", err.retryAfter);
         }
 
+        c.header("X-Gateway-Cache", "MISS");
         return c.json(err.toOpenAiError(), err.status as never);
       }
 
       if (timedOut || (err instanceof DOMException && err.name === "TimeoutError")) {
+        c.header("X-Gateway-Cache", "MISS");
         return c.json(
           openAiError("Upstream request timed out", "server_error", "upstream_timeout"),
           504,
@@ -372,6 +447,7 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
         err instanceof Error ? err.message : "Failed to reach upstream LLM server";
       const safeMessage = sanitizeSecretStrings(rawMessage, secrets);
 
+      c.header("X-Gateway-Cache", "MISS");
       return c.json(
         openAiError(
           `Upstream request failed: ${safeMessage}`,

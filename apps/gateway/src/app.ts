@@ -4,7 +4,7 @@ import type { Pool } from "pg";
 import type { GatewayConfig } from "./config.js";
 import { createDb, type GatewayDatabase } from "./db.js";
 import { createVirtualKeyAuthMiddleware, type GatewayAuthVariables } from "./middleware/auth.js";
-import { createChatCompletionsHandler } from "./routes/chat.js";
+import { createChatCompletionsHandler, type StreamCompletionEvent } from "./routes/chat.js";
 import { createHealthHandler } from "./routes/health.js";
 
 export interface GatewayAppDependencies {
@@ -13,6 +13,7 @@ export interface GatewayAppDependencies {
   redis: Pick<Redis, "ping" | "status">;
   db?: GatewayDatabase;
   fetchImpl?: typeof fetch;
+  onStreamComplete?: (event: StreamCompletionEvent) => void | Promise<void>;
 }
 
 export function createGatewayApp(deps: GatewayAppDependencies): Hono<{
@@ -40,6 +41,7 @@ export function createGatewayApp(deps: GatewayAppDependencies): Hono<{
       upstreamTimeoutMs: deps.config.upstreamTimeoutMs,
       upstreamSecrets: [deps.config.openaiApiKey, deps.config.geminiApiKey],
       fetchImpl: deps.fetchImpl,
+      onStreamComplete: deps.onStreamComplete,
     }),
   );
 

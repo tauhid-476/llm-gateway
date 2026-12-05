@@ -8,6 +8,7 @@ export interface SseStreamMetrics {
   ttftMs: number | null;
   totalLatencyMs: number;
   usage: SseUsage | null;
+  estimatedCompletionTokens: number;
   chunkCount: number;
   completed: boolean;
   aborted: boolean;
@@ -84,6 +85,31 @@ function parseUsageObject(candidate: unknown): SseUsage | null {
   };
 }
 
+function countDeltaChars(chunkObj: Record<string, unknown>): number {
+  if (!Array.isArray(chunkObj.choices)) {
+    return 0;
+  }
+
+  let chars = 0;
+  for (const choice of chunkObj.choices) {
+    if (!choice || typeof choice !== "object" || Array.isArray(choice)) {
+      continue;
+    }
+    const delta = (choice as Record<string, unknown>).delta;
+    if (!delta || typeof delta !== "object" || Array.isArray(delta)) {
+      continue;
+    }
+    const deltaObj = delta as Record<string, unknown>;
+    if (typeof deltaObj.content === "string") {
+      chars += deltaObj.content.length;
+    }
+    if (Array.isArray(deltaObj.tool_calls)) {
+      chars += JSON.stringify(deltaObj.tool_calls).length;
+    }
+  }
+  return chars;
+}
+
 export function createSsePassthroughTransform(options: CreateSsePassthroughOptions): {
   transform: TransformStream<Uint8Array, Uint8Array>;
   finalize: (completed: boolean, aborted: boolean, error?: string) => void;
@@ -94,6 +120,7 @@ export function createSsePassthroughTransform(options: CreateSsePassthroughOptio
   let lineBuffer = "";
   let ttftMs: number | null = null;
   let usage: SseUsage | null = null;
+  let streamedChars = 0;
   let chunkCount = 0;
   let sawDone = false;
   let finalized = false;
@@ -108,6 +135,7 @@ export function createSsePassthroughTransform(options: CreateSsePassthroughOptio
       ttftMs,
       totalLatencyMs: Math.max(0, now() - options.upstreamDispatchAt),
       usage,
+      estimatedCompletionTokens: streamedChars > 0 ? Math.ceil(streamedChars / 4) : 0,
       chunkCount,
       completed,
       aborted,
@@ -157,6 +185,8 @@ export function createSsePassthroughTransform(options: CreateSsePassthroughOptio
     if (ttftMs === null) {
       ttftMs = Math.max(0, now() - options.upstreamDispatchAt);
     }
+
+    streamedChars += countDeltaChars(chunkObj);
 
     const parsedUsage = parseUsageObject(chunkObj.usage);
     if (parsedUsage) {

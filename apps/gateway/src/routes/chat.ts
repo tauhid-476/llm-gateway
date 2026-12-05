@@ -7,6 +7,15 @@ import {
   type OpenAiChatCompletionRequest,
   type ProviderRegistry,
 } from "../providers/index.js";
+import {
+  calculateCostNanodollars,
+  estimateChoiceTextTokens,
+  estimateRequestConsumption,
+  type ModelPricing,
+  type RateLimitRejectionReason,
+  type RateLimitReservation,
+  type RedisRateLimiter,
+} from "../ratelimit/index.js";
 import { resolveModelAlias, type ResolvedModelAlias } from "../routing/aliases.js";
 import { pipeSseResponseStream, type SseStreamMetrics } from "../streaming/sse.js";
 
@@ -21,6 +30,9 @@ export interface ChatRouteConfig {
   db: GatewayDatabase;
   providers: ProviderRegistry;
   upstreamTimeoutMs: number;
+  defaultMaxTokens?: number;
+  rateLimiter?: RedisRateLimiter;
+  pricingOverrides?: Record<string, ModelPricing>;
   upstreamSecrets?: Array<string | undefined>;
   fetchImpl?: typeof fetch;
   onStreamComplete?: (event: StreamCompletionEvent) => void | Promise<void>;
@@ -34,10 +46,22 @@ interface ChatCompletionPayload {
   [key: string]: unknown;
 }
 
+function formatRateLimitMessage(reason: RateLimitRejectionReason, retryAfterSeconds: number): string {
+  switch (reason) {
+    case "rpm_limit_exceeded":
+      return `Rate limit exceeded: requests per minute (RPM) limit reached. Please retry after ${retryAfterSeconds}s.`;
+    case "tpm_limit_exceeded":
+      return `Rate limit exceeded: tokens per minute (TPM) limit reached. Please retry after ${retryAfterSeconds}s.`;
+    case "usd_budget_exceeded":
+      return "Rate limit exceeded: USD spend budget exhausted for this virtual API key.";
+  }
+}
+
 export function createChatCompletionsHandler(config: ChatRouteConfig) {
   const secrets = (config.upstreamSecrets ?? []).filter(
     (s): s is string => typeof s === "string" && s.length > 0,
   );
+  const defaultMaxTokens = config.defaultMaxTokens ?? 1024;
 
   return async (c: Context<{ Variables: GatewayAuthVariables }>) => {
     let body: ChatCompletionPayload;
@@ -131,6 +155,51 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
       );
     }
 
+    const virtualKey = c.get("virtualKey");
+    const requestPayload = body as OpenAiChatCompletionRequest;
+    const estimate = estimateRequestConsumption({
+      request: requestPayload,
+      provider: resolved.target.provider,
+      model: resolved.target.model,
+      defaultMaxTokens,
+      pricingOverrides: config.pricingOverrides,
+    });
+
+    let reservation: RateLimitReservation | null = null;
+    if (config.rateLimiter) {
+      try {
+        const admission = await config.rateLimiter.admitAndReserve({
+          virtualKey,
+          estimatedTokens: estimate.estimatedTotalTokens,
+          estimatedCostNanodollars: estimate.estimatedCostNanodollars,
+        });
+
+        if (!admission.allowed) {
+          c.header("Retry-After", String(admission.retryAfterSeconds));
+          return c.json(
+            openAiError(
+              formatRateLimitMessage(admission.reason, admission.retryAfterSeconds),
+              "rate_limit_error",
+              admission.reason,
+            ),
+            429,
+          );
+        }
+
+        reservation = admission.reservation;
+      } catch (err) {
+        console.error("[gateway:ratelimit] admission check failed:", err);
+        return c.json(
+          openAiError(
+            "Rate limiter service is temporarily unavailable",
+            "server_error",
+            "rate_limiter_unavailable",
+          ),
+          503,
+        );
+      }
+    }
+
     const passthroughHeaders = new Headers();
     for (const [key, value] of c.req.raw.headers.entries()) {
       const lower = key.toLowerCase();
@@ -139,7 +208,6 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
       }
     }
 
-    const virtualKey = c.get("virtualKey");
     const upstreamAbortController = new AbortController();
     let timedOut = false;
     let clientDisconnected = false;
@@ -166,12 +234,26 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
       c.req.raw.signal.removeEventListener("abort", onClientAbort);
     };
 
+    const scheduleReconcile = (actualTokens: number, actualCostNanodollars: number) => {
+      if (!reservation) {
+        return;
+      }
+      void reservation
+        .reconcile({
+          actualTokens,
+          actualCostNanodollars,
+        })
+        .catch((err) => {
+          console.error("[gateway:ratelimit] async reconciliation failed:", err);
+        });
+    };
+
     try {
       const upstreamDispatchAt = performance.now();
 
       const result = await adapter.chatCompletion({
         targetModel: resolved.target.model,
-        body: body as OpenAiChatCompletionRequest,
+        body: requestPayload,
         stream: body.stream === true,
         passthroughHeaders,
         signal: upstreamAbortController.signal,
@@ -198,6 +280,30 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
           },
           onComplete: (metrics) => {
             cleanupAbortLinks();
+
+            if (reservation) {
+              let actualPromptTokens = 0;
+              let actualCompletionTokens = 0;
+              let actualTotalTokens = 0;
+
+              if (metrics.usage) {
+                actualPromptTokens = metrics.usage.promptTokens;
+                actualCompletionTokens = metrics.usage.completionTokens;
+                actualTotalTokens = metrics.usage.totalTokens;
+              } else if (metrics.chunkCount > 0) {
+                actualPromptTokens = estimate.estimatedPromptTokens;
+                actualCompletionTokens = metrics.estimatedCompletionTokens;
+                actualTotalTokens = actualPromptTokens + actualCompletionTokens;
+              }
+
+              const actualCostNanodollars = calculateCostNanodollars(
+                estimate.pricing,
+                actualPromptTokens,
+                actualCompletionTokens,
+              );
+              scheduleReconcile(actualTotalTokens, actualCostNanodollars);
+            }
+
             return config.onStreamComplete?.({
               virtualKeyId: virtualKey.id,
               modelAlias: resolved.alias,
@@ -217,9 +323,25 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
       }
 
       cleanupAbortLinks();
+
+      if (reservation) {
+        const actualPromptTokens = result.usage?.prompt_tokens ?? estimate.estimatedPromptTokens;
+        const actualCompletionTokens =
+          result.usage?.completion_tokens ?? estimateChoiceTextTokens(result.body);
+        const actualTotalTokens =
+          result.usage?.total_tokens ?? actualPromptTokens + actualCompletionTokens;
+        const actualCostNanodollars = calculateCostNanodollars(
+          estimate.pricing,
+          actualPromptTokens,
+          actualCompletionTokens,
+        );
+        scheduleReconcile(actualTotalTokens, actualCostNanodollars);
+      }
+
       return c.json(result.body, result.status as never);
     } catch (err) {
       cleanupAbortLinks();
+      scheduleReconcile(0, 0);
 
       if (err instanceof ProviderAdapterError) {
         if (err.reason === "client_abort" || clientDisconnected || c.req.raw.signal.aborted) {

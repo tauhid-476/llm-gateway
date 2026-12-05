@@ -7,6 +7,8 @@ export interface GatewayConfig {
   geminiBaseUrl: string;
   upstreamTimeoutMs: number;
   healthCheckTimeoutMs: number;
+  defaultMaxTokens: number;
+  rateLimitWindowSeconds: number;
   openaiApiKey?: string;
   geminiApiKey?: string;
 }
@@ -22,13 +24,14 @@ function normalizeBaseUrl(value: string | undefined, fallback: string): string {
   return resolved.replace(/\/+$/, "");
 }
 
-export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig {
-  const port = Number.parseInt(env.PORT ?? "8080", 10);
-  const upstreamTimeoutMs = Number.parseInt(env.UPSTREAM_TIMEOUT_MS ?? "30000", 10);
-  const healthCheckTimeoutMs = Number.parseInt(env.HEALTH_CHECK_TIMEOUT_MS ?? "1500", 10);
+function parsePositiveInt(value: string | undefined, fallback: number): number {
+  const parsed = Number.parseInt(value ?? String(fallback), 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
 
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig {
   return {
-    port: Number.isFinite(port) && port > 0 ? port : 8080,
+    port: parsePositiveInt(env.PORT, 8080),
     databaseUrl:
       env.DATABASE_URL ?? "postgres://gateway:gateway@localhost:5435/llm_gateway",
     redisUrl: env.REDIS_URL ?? "redis://localhost:6380",
@@ -38,12 +41,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
       env.GEMINI_BASE_URL,
       "https://generativelanguage.googleapis.com/v1beta",
     ),
-    upstreamTimeoutMs:
-      Number.isFinite(upstreamTimeoutMs) && upstreamTimeoutMs > 0 ? upstreamTimeoutMs : 30000,
-    healthCheckTimeoutMs:
-      Number.isFinite(healthCheckTimeoutMs) && healthCheckTimeoutMs > 0
-        ? healthCheckTimeoutMs
-        : 1500,
+    upstreamTimeoutMs: parsePositiveInt(env.UPSTREAM_TIMEOUT_MS, 30000),
+    healthCheckTimeoutMs: parsePositiveInt(env.HEALTH_CHECK_TIMEOUT_MS, 1500),
+    defaultMaxTokens: parsePositiveInt(env.DEFAULT_MAX_TOKENS, 1024),
+    rateLimitWindowSeconds: parsePositiveInt(env.RATE_LIMIT_WINDOW_SECONDS, 60),
     openaiApiKey: optionalSecret(env.OPENAI_API_KEY),
     geminiApiKey: optionalSecret(env.GEMINI_API_KEY),
   };

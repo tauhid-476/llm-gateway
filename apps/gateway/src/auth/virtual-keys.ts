@@ -144,11 +144,31 @@ export async function authenticateVirtualKey(
   };
 }
 
+function normalizeUsdBudgetInput(value: string | number | null | undefined): string | null | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (value === null) {
+    return null;
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value < 0) {
+      throw new Error("usdBudgetLimit must be a non-negative finite number");
+    }
+    return value.toFixed(6);
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  return trimmed;
+}
+
 export interface CreateVirtualKeyInput {
   name: string;
   rpmLimit?: number | null;
   tpmLimit?: number | null;
-  usdBudgetLimit?: string | null;
+  usdBudgetLimit?: string | number | null;
 }
 
 export async function createVirtualKeyRecord(
@@ -156,6 +176,8 @@ export async function createVirtualKeyRecord(
   input: CreateVirtualKeyInput,
 ): Promise<{ record: VirtualKey; rawKey: string }> {
   const generated = generateVirtualKey();
+  const usdBudgetLimit = normalizeUsdBudgetInput(input.usdBudgetLimit) ?? null;
+
   const [record] = await db
     .insert(virtualKeys)
     .values({
@@ -165,7 +187,7 @@ export async function createVirtualKeyRecord(
       status: "active",
       rpmLimit: input.rpmLimit ?? null,
       tpmLimit: input.tpmLimit ?? null,
-      usdBudgetLimit: input.usdBudgetLimit ?? null,
+      usdBudgetLimit,
     })
     .returning();
 
@@ -174,6 +196,45 @@ export async function createVirtualKeyRecord(
   }
 
   return { record, rawKey: generated.rawKey };
+}
+
+export interface UpdateVirtualKeyLimitsInput {
+  rpmLimit?: number | null;
+  tpmLimit?: number | null;
+  usdBudgetLimit?: string | number | null;
+}
+
+export async function updateVirtualKeyLimits(
+  db: GatewayDatabase,
+  id: string,
+  limits: UpdateVirtualKeyLimitsInput,
+): Promise<VirtualKey | null> {
+  const patch: {
+    rpmLimit?: number | null;
+    tpmLimit?: number | null;
+    usdBudgetLimit?: string | null;
+    updatedAt: Date;
+  } = {
+    updatedAt: new Date(),
+  };
+
+  if (limits.rpmLimit !== undefined) {
+    patch.rpmLimit = limits.rpmLimit;
+  }
+  if (limits.tpmLimit !== undefined) {
+    patch.tpmLimit = limits.tpmLimit;
+  }
+  if (limits.usdBudgetLimit !== undefined) {
+    patch.usdBudgetLimit = normalizeUsdBudgetInput(limits.usdBudgetLimit) ?? null;
+  }
+
+  const [updated] = await db
+    .update(virtualKeys)
+    .set(patch)
+    .where(eq(virtualKeys.id, id))
+    .returning();
+
+  return updated ?? null;
 }
 
 export async function revokeVirtualKeyById(

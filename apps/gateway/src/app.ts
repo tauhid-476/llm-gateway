@@ -5,17 +5,26 @@ import type { GatewayConfig } from "./config.js";
 import { createDb, type GatewayDatabase } from "./db.js";
 import { createVirtualKeyAuthMiddleware, type GatewayAuthVariables } from "./middleware/auth.js";
 import { createProviderRegistry, type ProviderRegistry } from "./providers/index.js";
+import {
+  createRedisRateLimiter,
+  type ModelPricing,
+  type RateLimitReconciliationResult,
+  type RedisRateLimiter,
+} from "./ratelimit/index.js";
 import { createChatCompletionsHandler, type StreamCompletionEvent } from "./routes/chat.js";
 import { createHealthHandler } from "./routes/health.js";
 
 export interface GatewayAppDependencies {
   config: GatewayConfig;
   postgres: Pool;
-  redis: Pick<Redis, "ping" | "status">;
+  redis: Pick<Redis, "ping" | "status" | "eval" | "evalsha" | "get" | "hgetall">;
   db?: GatewayDatabase;
   providers?: ProviderRegistry;
+  rateLimiter?: RedisRateLimiter;
+  pricingOverrides?: Record<string, ModelPricing>;
   fetchImpl?: typeof fetch;
   onStreamComplete?: (event: StreamCompletionEvent) => void | Promise<void>;
+  onRateLimitReconcile?: (event: RateLimitReconciliationResult) => void | Promise<void>;
 }
 
 export function createGatewayApp(deps: GatewayAppDependencies): Hono<{
@@ -28,6 +37,13 @@ export function createGatewayApp(deps: GatewayAppDependencies): Hono<{
     createProviderRegistry({
       config: deps.config,
       fetchImpl: deps.fetchImpl,
+    });
+  const rateLimiter =
+    deps.rateLimiter ??
+    createRedisRateLimiter({
+      redis: deps.redis,
+      windowSeconds: deps.config.rateLimitWindowSeconds,
+      onReconcile: deps.onRateLimitReconcile,
     });
 
   app.get(
@@ -47,6 +63,9 @@ export function createGatewayApp(deps: GatewayAppDependencies): Hono<{
       db,
       providers,
       upstreamTimeoutMs: deps.config.upstreamTimeoutMs,
+      defaultMaxTokens: deps.config.defaultMaxTokens,
+      rateLimiter,
+      pricingOverrides: deps.pricingOverrides,
       upstreamSecrets: [deps.config.openaiApiKey, deps.config.geminiApiKey],
       fetchImpl: deps.fetchImpl,
       onStreamComplete: deps.onStreamComplete,

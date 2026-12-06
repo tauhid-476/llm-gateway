@@ -12,6 +12,7 @@
     "typecheck": "pnpm -r typecheck && tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
     "test:integration": "vitest run",
+    "test:load": "node tests/load/run.mjs",
     "test:watch": "vitest",
     "compose:up": "docker compose up -d --build --wait",
     "compose:down": "docker compose down"

@@ -6,12 +6,14 @@ import {
   ATTR_URL_PATH,
 } from "@opentelemetry/semantic-conventions";
 import { Hono } from "hono";
+import { cors } from "hono/cors";
 import type { Redis } from "ioredis";
 import type { Pool } from "pg";
 import { createRedisPromptCache, type PromptCache } from "./cache/index.js";
 import type { GatewayConfig } from "./config.js";
 import { createDb, type GatewayDatabase } from "./db.js";
 import { createPostgresRequestLogger, type RequestLogger } from "./logging/index.js";
+import { createAdminAuthMiddleware } from "./middleware/admin-auth.js";
 import { createVirtualKeyAuthMiddleware, type GatewayAuthVariables } from "./middleware/auth.js";
 import {
   createGatewayTelemetry,
@@ -30,6 +32,7 @@ import {
   type CircuitBreakerRegistry,
   type CircuitStateChangeEvent,
 } from "./resilience/index.js";
+import { createAdminRoutes } from "./routes/admin.js";
 import { createChatCompletionsHandler, type StreamCompletionEvent } from "./routes/chat.js";
 import { createHealthHandler } from "./routes/health.js";
 import { createMetricsHandler } from "./routes/metrics.js";
@@ -124,6 +127,26 @@ export function createGatewayApp(deps: GatewayAppDependencies): Hono<{
     "/metrics",
     createMetricsHandler({
       metrics: telemetry.metrics,
+      circuitBreakers,
+    }),
+  );
+
+  app.use(
+    "/admin/*",
+    cors({
+      origin: "*",
+      allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+      allowHeaders: ["Authorization", "Content-Type", "X-Admin-Key", "X-Admin-Api-Key"],
+    }),
+  );
+  app.use("/admin/*", createAdminAuthMiddleware(deps.config.adminApiKey));
+  app.route(
+    "/admin",
+    createAdminRoutes({
+      db,
+      config: deps.config,
+      providers,
+      rateLimiter,
       circuitBreakers,
     }),
   );

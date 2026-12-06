@@ -1,5 +1,5 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { desc, eq } from "drizzle-orm";
 import type { GatewayDatabase } from "../db.js";
 import { virtualKeys, type VirtualKey } from "../db/schema.js";
 
@@ -21,11 +21,47 @@ export interface AuthenticatedVirtualKey {
   usdBudgetLimit: string | null;
 }
 
+export interface VirtualKeyPublicRecord {
+  id: string;
+  name: string;
+  keyPrefix: string;
+  maskedKey: string;
+  status: VirtualKey["status"];
+  rpmLimit: number | null;
+  tpmLimit: number | null;
+  usdBudgetLimit: string | null;
+  revokedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type AuthFailureReason = "missing_or_malformed_header" | "invalid_key" | "revoked_key";
 
 export type AuthenticateVirtualKeyResult =
   | { ok: true; virtualKey: AuthenticatedVirtualKey }
   | { ok: false; reason: AuthFailureReason };
+
+export function formatMaskedVirtualKey(keyPrefix: string): string {
+  return `${keyPrefix}_••••••••`;
+}
+
+export function toPublicVirtualKey(
+  row: Omit<VirtualKey, "keyHash"> & { keyHash?: string },
+): VirtualKeyPublicRecord {
+  return {
+    id: row.id,
+    name: row.name,
+    keyPrefix: row.keyPrefix,
+    maskedKey: formatMaskedVirtualKey(row.keyPrefix),
+    status: row.status,
+    rpmLimit: row.rpmLimit,
+    tpmLimit: row.tpmLimit,
+    usdBudgetLimit: row.usdBudgetLimit,
+    revokedAt: row.revokedAt ? row.revokedAt.toISOString() : null,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
 
 export function hashVirtualKey(rawKey: string, saltHex?: string): string {
   const salt = saltHex ?? randomBytes(16).toString("hex");
@@ -161,7 +197,14 @@ function normalizeUsdBudgetInput(value: string | number | null | undefined): str
   if (trimmed.length === 0) {
     return null;
   }
-  return trimmed;
+  if (!/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    throw new Error("usdBudgetLimit must be a non-negative decimal number");
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    throw new Error("usdBudgetLimit must be a non-negative finite number");
+  }
+  return parsed.toFixed(6);
 }
 
 export interface CreateVirtualKeyInput {
@@ -198,10 +241,114 @@ export async function createVirtualKeyRecord(
   return { record, rawKey: generated.rawKey };
 }
 
+export async function listVirtualKeys(
+  db: GatewayDatabase,
+  options?: { status?: VirtualKey["status"] },
+): Promise<Array<Omit<VirtualKey, "keyHash">>> {
+  const baseQuery = db
+    .select({
+      id: virtualKeys.id,
+      name: virtualKeys.name,
+      keyPrefix: virtualKeys.keyPrefix,
+      status: virtualKeys.status,
+      rpmLimit: virtualKeys.rpmLimit,
+      tpmLimit: virtualKeys.tpmLimit,
+      usdBudgetLimit: virtualKeys.usdBudgetLimit,
+      revokedAt: virtualKeys.revokedAt,
+      createdAt: virtualKeys.createdAt,
+      updatedAt: virtualKeys.updatedAt,
+    })
+    .from(virtualKeys);
+
+  if (options?.status) {
+    return baseQuery
+      .where(eq(virtualKeys.status, options.status))
+      .orderBy(desc(virtualKeys.createdAt));
+  }
+
+  return baseQuery.orderBy(desc(virtualKeys.createdAt));
+}
+
+export async function getVirtualKeyById(
+  db: GatewayDatabase,
+  id: string,
+): Promise<Omit<VirtualKey, "keyHash"> | null> {
+  const [row] = await db
+    .select({
+      id: virtualKeys.id,
+      name: virtualKeys.name,
+      keyPrefix: virtualKeys.keyPrefix,
+      status: virtualKeys.status,
+      rpmLimit: virtualKeys.rpmLimit,
+      tpmLimit: virtualKeys.tpmLimit,
+      usdBudgetLimit: virtualKeys.usdBudgetLimit,
+      revokedAt: virtualKeys.revokedAt,
+      createdAt: virtualKeys.createdAt,
+      updatedAt: virtualKeys.updatedAt,
+    })
+    .from(virtualKeys)
+    .where(eq(virtualKeys.id, id))
+    .limit(1);
+
+  return row ?? null;
+}
+
 export interface UpdateVirtualKeyLimitsInput {
   rpmLimit?: number | null;
   tpmLimit?: number | null;
   usdBudgetLimit?: string | number | null;
+}
+
+export interface UpdateVirtualKeyInput extends UpdateVirtualKeyLimitsInput {
+  name?: string;
+}
+
+export async function updateVirtualKey(
+  db: GatewayDatabase,
+  id: string,
+  input: UpdateVirtualKeyInput,
+): Promise<Omit<VirtualKey, "keyHash"> | null> {
+  const patch: {
+    name?: string;
+    rpmLimit?: number | null;
+    tpmLimit?: number | null;
+    usdBudgetLimit?: string | null;
+    updatedAt: Date;
+  } = {
+    updatedAt: new Date(),
+  };
+
+  if (input.name !== undefined) {
+    patch.name = input.name;
+  }
+  if (input.rpmLimit !== undefined) {
+    patch.rpmLimit = input.rpmLimit;
+  }
+  if (input.tpmLimit !== undefined) {
+    patch.tpmLimit = input.tpmLimit;
+  }
+  if (input.usdBudgetLimit !== undefined) {
+    patch.usdBudgetLimit = normalizeUsdBudgetInput(input.usdBudgetLimit) ?? null;
+  }
+
+  const [updated] = await db
+    .update(virtualKeys)
+    .set(patch)
+    .where(eq(virtualKeys.id, id))
+    .returning({
+      id: virtualKeys.id,
+      name: virtualKeys.name,
+      keyPrefix: virtualKeys.keyPrefix,
+      status: virtualKeys.status,
+      rpmLimit: virtualKeys.rpmLimit,
+      tpmLimit: virtualKeys.tpmLimit,
+      usdBudgetLimit: virtualKeys.usdBudgetLimit,
+      revokedAt: virtualKeys.revokedAt,
+      createdAt: virtualKeys.createdAt,
+      updatedAt: virtualKeys.updatedAt,
+    });
+
+  return updated ?? null;
 }
 
 export async function updateVirtualKeyLimits(

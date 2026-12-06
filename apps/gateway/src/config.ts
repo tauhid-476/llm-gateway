@@ -1,5 +1,6 @@
 export interface GatewayConfig {
   port: number;
+  adminApiKey?: string;
   databaseUrl: string;
   redisUrl: string;
   mockLlmBaseUrl: string;
@@ -84,6 +85,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
 
   return {
     port: parsePositiveInt(env.PORT, 8080),
+    adminApiKey: optionalSecret(env.ADMIN_API_KEY),
     databaseUrl:
       env.DATABASE_URL ?? "postgres://gateway:gateway@localhost:5435/llm_gateway",
     redisUrl: env.REDIS_URL ?? "redis://localhost:6380",

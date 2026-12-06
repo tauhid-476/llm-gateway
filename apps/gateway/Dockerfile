@@ -8,6 +8,7 @@ FROM base AS builder
 WORKDIR /app
 
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
+COPY apps/admin/package.json ./apps/admin/package.json
 COPY apps/gateway/package.json ./apps/gateway/package.json
 COPY apps/mock-llm/package.json ./apps/mock-llm/package.json
 

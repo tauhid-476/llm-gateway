@@ -20,6 +20,9 @@ export interface GatewayConfig {
   requestLogBatchSize: number;
   requestLogFlushIntervalMs: number;
   requestLogMaxBufferSize: number;
+  otelServiceName: string;
+  otelExporterOtlpEndpoint?: string;
+  otelTracesEnabled: boolean;
   openaiApiKey?: string;
   geminiApiKey?: string;
 }
@@ -60,7 +63,25 @@ function parseUnitInterval(value: string | undefined, fallback: number): number 
   return Number.isFinite(parsed) && parsed > 0 && parsed <= 1 ? parsed : fallback;
 }
 
+function parseBoolean(value: string | undefined, fallback: boolean): boolean {
+  if (value === undefined) {
+    return fallback;
+  }
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "true" || normalized === "1" || normalized === "yes") {
+    return true;
+  }
+  if (normalized === "false" || normalized === "0" || normalized === "no") {
+    return false;
+  }
+  return fallback;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig {
+  const otelExporterOtlpEndpoint = optionalSecret(
+    env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT ?? env.OTEL_EXPORTER_OTLP_ENDPOINT,
+  );
+
   return {
     port: parsePositiveInt(env.PORT, 8080),
     databaseUrl:
@@ -99,6 +120,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
     requestLogBatchSize: parsePositiveInt(env.REQUEST_LOG_BATCH_SIZE, 50),
     requestLogFlushIntervalMs: parsePositiveInt(env.REQUEST_LOG_FLUSH_INTERVAL_MS, 100),
     requestLogMaxBufferSize: parsePositiveInt(env.REQUEST_LOG_MAX_BUFFER_SIZE, 10000),
+    otelServiceName: optionalSecret(env.OTEL_SERVICE_NAME) ?? "llm-gateway",
+    otelExporterOtlpEndpoint,
+    otelTracesEnabled: parseBoolean(env.OTEL_TRACES_ENABLED, true),
     openaiApiKey: optionalSecret(env.OPENAI_API_KEY),
     geminiApiKey: optionalSecret(env.GEMINI_API_KEY),
   };

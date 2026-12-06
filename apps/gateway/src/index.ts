@@ -5,6 +5,8 @@ import { createDb, createPostgresPool } from "./db.js";
 import { runMigrations } from "./db/migrate.js";
 import { seedDefaultAliases } from "./db/seed.js";
 import { createPostgresRequestLogger } from "./logging/index.js";
+import { createGatewayTelemetry } from "./observability/index.js";
+import { createProviderRegistry } from "./providers/index.js";
 import { createRedisClient } from "./redis.js";
 
 const config = loadConfig();
@@ -14,6 +16,15 @@ const redis = createRedisClient(config.redisUrl);
 
 await runMigrations(db);
 await seedDefaultAliases(db);
+
+const providers = createProviderRegistry({ config });
+const telemetry = createGatewayTelemetry({
+  serviceName: config.otelServiceName,
+  otlpEndpoint: config.otelExporterOtlpEndpoint,
+  registerGlobalTracer: true,
+  tracingEnabled: config.otelTracesEnabled,
+  initialProviders: providers.list(),
+});
 
 const requestLogger = createPostgresRequestLogger({
   db,
@@ -27,7 +38,9 @@ const app = createGatewayApp({
   postgres,
   redis,
   db,
+  providers,
   requestLogger,
+  telemetry,
 });
 
 const server = serve(
@@ -53,7 +66,7 @@ const shutdown = async (signal: string) => {
     }
   });
 
-  await requestLogger.shutdown();
+  await Promise.allSettled([requestLogger.shutdown(), telemetry.shutdown()]);
 
   await Promise.allSettled([
     postgres.end(),

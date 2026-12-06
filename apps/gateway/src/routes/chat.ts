@@ -1,9 +1,23 @@
+import { context, SpanKind, SpanStatusCode, trace, type Span } from "@opentelemetry/api";
+import { ATTR_ERROR_TYPE, ATTR_HTTP_RESPONSE_STATUS_CODE } from "@opentelemetry/semantic-conventions";
+import {
+  ATTR_GEN_AI_OPERATION_NAME,
+  ATTR_GEN_AI_REQUEST_MODEL,
+  ATTR_GEN_AI_REQUEST_STREAM,
+  ATTR_GEN_AI_RESPONSE_MODEL,
+  ATTR_GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK,
+  ATTR_GEN_AI_SYSTEM,
+  ATTR_GEN_AI_USAGE_INPUT_TOKENS,
+  ATTR_GEN_AI_USAGE_OUTPUT_TOKENS,
+  GEN_AI_OPERATION_NAME_VALUE_CHAT,
+} from "@opentelemetry/semantic-conventions/incubating";
 import type { Context } from "hono";
 import { createReplaySseStream, type PromptCache } from "../cache/index.js";
 import type { GatewayDatabase } from "../db.js";
 import { openAiError, sanitizeSecretStrings } from "../errors.js";
 import type { RequestLogInput, RequestLogger } from "../logging/index.js";
 import type { GatewayAuthVariables } from "../middleware/auth.js";
+import type { GatewayTelemetry } from "../observability/index.js";
 import {
   isTimeoutError,
   normalizeFetchError,
@@ -16,6 +30,7 @@ import {
   estimateChoiceTextTokens,
   estimateRequestConsumption,
   getModelPricing,
+  nanodollarsToUsd,
   type ModelPricing,
   type RateLimitRejectionReason,
   type RateLimitReservation,
@@ -42,6 +57,7 @@ export interface ChatRouteConfig {
   rateLimiter?: RedisRateLimiter;
   promptCache?: PromptCache;
   requestLogger?: RequestLogger;
+  telemetry?: GatewayTelemetry;
   pricingOverrides?: Record<string, ModelPricing>;
   upstreamSecrets?: Array<string | undefined>;
   fetchImpl?: typeof fetch;
@@ -156,13 +172,47 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
     const requestStartedAt = c.get("requestStartedAt") ?? performance.now();
     const virtualKey = c.get("virtualKey");
     const virtualKeyId = virtualKey?.id ?? null;
+    const rootContext = c.get("traceContext") ?? context.active();
+    const rootSpan = c.get("rootSpan");
+    const tracer = config.telemetry?.tracing.tracer;
+    const metrics = config.telemetry?.metrics;
+
+    const recordRequestOutcome = (input: {
+      statusCode: number;
+      provider?: string | null;
+      modelAlias?: string | null;
+      cacheHit: boolean;
+      stream: boolean;
+      totalLatencyMs?: number;
+    }) => {
+      const elapsedMs = input.totalLatencyMs ?? Math.max(0, performance.now() - requestStartedAt);
+      metrics?.recordRequest({
+        route: "/v1/chat/completions",
+        method: c.req.method,
+        statusCode: input.statusCode,
+        provider: input.provider ?? null,
+        modelAlias: input.modelAlias ?? null,
+        cacheHit: input.cacheHit,
+        stream: input.stream,
+        durationSeconds: elapsedMs / 1000,
+      });
+    };
 
     const logRequest = (
       entry: Omit<RequestLogInput, "totalLatencyMs"> & { totalLatencyMs?: number },
     ) => {
+      const totalLatencyMs = entry.totalLatencyMs ?? Math.max(0, performance.now() - requestStartedAt);
       config.requestLogger?.enqueue({
         ...entry,
-        totalLatencyMs: entry.totalLatencyMs ?? Math.max(0, performance.now() - requestStartedAt),
+        totalLatencyMs,
+      });
+      recordRequestOutcome({
+        statusCode: entry.statusCode,
+        provider: entry.resolvedProvider,
+        modelAlias: entry.modelAlias,
+        cacheHit: entry.cacheHit,
+        stream: entry.stream ?? false,
+        totalLatencyMs,
       });
     };
 
@@ -170,6 +220,7 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
     try {
       body = await c.req.json<ChatCompletionPayload>();
     } catch {
+      rootSpan?.setAttributes({ "gateway.error.code": "invalid_json" });
       logRequest({
         virtualKeyId,
         modelAlias: null,
@@ -194,8 +245,9 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
       body && typeof body === "object" && !Array.isArray(body) && typeof body.model === "string"
         ? body.model.trim() || null
         : null;
-    const isStreamRequested =
-      body && typeof body === "object" && !Array.isArray(body) && body.stream === true;
+    const isStreamRequested = Boolean(
+      body && typeof body === "object" && !Array.isArray(body) && body.stream === true,
+    );
 
     if (
       !body ||
@@ -204,6 +256,10 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
       !Array.isArray(body.messages) ||
       body.messages.length === 0
     ) {
+      rootSpan?.setAttributes({
+        "gateway.error.code": "invalid_messages",
+        ...(rawModelAlias ? { "gateway.model_alias": rawModelAlias } : {}),
+      });
       logRequest({
         virtualKeyId,
         modelAlias: rawModelAlias,
@@ -230,6 +286,7 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
     }
 
     if (typeof body.model !== "string" || body.model.trim().length === 0) {
+      rootSpan?.setAttributes({ "gateway.error.code": "invalid_model" });
       logRequest({
         virtualKeyId,
         modelAlias: null,
@@ -256,6 +313,10 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
     }
 
     if (body.stream !== undefined && body.stream !== null && typeof body.stream !== "boolean") {
+      rootSpan?.setAttributes({
+        "gateway.error.code": "invalid_stream",
+        "gateway.model_alias": body.model.trim(),
+      });
       logRequest({
         virtualKeyId,
         modelAlias: body.model.trim(),
@@ -283,10 +344,36 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
 
     const requestedAlias = body.model.trim();
     const isStream = body.stream === true;
+    rootSpan?.setAttributes({
+      "gateway.model_alias": requestedAlias,
+      [ATTR_GEN_AI_REQUEST_MODEL]: requestedAlias,
+      [ATTR_GEN_AI_REQUEST_STREAM]: isStream,
+      [ATTR_GEN_AI_OPERATION_NAME]: GEN_AI_OPERATION_NAME_VALUE_CHAT,
+    });
+
+    const routingSpan = tracer?.startSpan(
+      "gateway.routing",
+      {
+        kind: SpanKind.INTERNAL,
+        attributes: {
+          "gateway.model_alias": requestedAlias,
+        },
+      },
+      rootContext,
+    );
+    const routingContext = routingSpan ? trace.setSpan(rootContext, routingSpan) : rootContext;
+
     let resolved: ResolvedModelAlias | null;
     try {
-      resolved = await resolveModelAlias(config.db, requestedAlias);
-    } catch {
+      resolved = await context.with(routingContext, () =>
+        resolveModelAlias(config.db, requestedAlias),
+      );
+    } catch (err) {
+      if (err instanceof Error) {
+        routingSpan?.recordException(err);
+      }
+      routingSpan?.setStatus({ code: SpanStatusCode.ERROR, message: "routing_unavailable" });
+      routingSpan?.end();
       logRequest({
         virtualKeyId,
         modelAlias: requestedAlias,
@@ -312,6 +399,9 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
     }
 
     if (!resolved) {
+      routingSpan?.setAttributes({ "gateway.routing.found": false });
+      routingSpan?.setStatus({ code: SpanStatusCode.ERROR, message: "model_not_found" });
+      routingSpan?.end();
       logRequest({
         virtualKeyId,
         modelAlias: requestedAlias,
@@ -339,6 +429,12 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
 
     const firstSupportedTarget = resolved.targets.find((t) => Boolean(config.providers.get(t.provider)));
     if (!firstSupportedTarget) {
+      routingSpan?.setAttributes({
+        "gateway.routing.found": true,
+        "gateway.routing.supported": false,
+      });
+      routingSpan?.setStatus({ code: SpanStatusCode.ERROR, message: "provider_not_supported" });
+      routingSpan?.end();
       logRequest({
         virtualKeyId,
         modelAlias: resolved.alias,
@@ -363,6 +459,17 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
       );
     }
 
+    routingSpan?.setAttributes({
+      "gateway.routing.found": true,
+      "gateway.routing.supported": true,
+      "gateway.routing.target_count": resolved.targets.length,
+      "gateway.routing.ttft_timeout_ms": resolved.ttftTimeoutMs,
+      "gateway.routing.primary_provider": firstSupportedTarget.provider,
+      "gateway.routing.primary_model": firstSupportedTarget.model,
+    });
+    routingSpan?.setStatus({ code: SpanStatusCode.OK });
+    routingSpan?.end();
+
     const requestPayload = body as OpenAiChatCompletionRequest;
 
     const cacheKey =
@@ -370,12 +477,77 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
         ? config.promptCache.buildKey(resolved.alias, requestPayload)
         : null;
 
-    if (cacheKey && config.promptCache) {
-      try {
-        const cached = await config.promptCache.get(cacheKey);
-        if (cached) {
-          if (cached.kind === "stream") {
-            const replayStream = createReplaySseStream(cached.rawSse);
+    if (config.promptCache) {
+      const cacheSpan = tracer?.startSpan(
+        "gateway.cache.lookup",
+        {
+          kind: SpanKind.CLIENT,
+          attributes: {
+            "gateway.model_alias": resolved.alias,
+            "gateway.cache.eligible": Boolean(cacheKey),
+          },
+        },
+        rootContext,
+      );
+      const cacheContext = cacheSpan ? trace.setSpan(rootContext, cacheSpan) : rootContext;
+
+      if (cacheKey) {
+        try {
+          const cached = await context.with(cacheContext, () => config.promptCache!.get(cacheKey));
+          if (cached) {
+            cacheSpan?.setAttributes({
+              "gateway.cache.hit": true,
+              "gateway.cache.kind": cached.kind,
+            });
+            cacheSpan?.setStatus({ code: SpanStatusCode.OK });
+            cacheSpan?.end();
+
+            metrics?.recordCacheLookup({ modelAlias: resolved.alias, result: "hit" });
+
+            const cachedCompletionTokens =
+              cached.kind === "json"
+                ? (cached.body.usage?.completion_tokens ?? 0)
+                : 0;
+            const cachedPromptTokens =
+              cached.kind === "json"
+                ? (cached.body.usage?.prompt_tokens ?? 0)
+                : 0;
+
+            rootSpan?.setAttributes({
+              "gateway.cache.hit": true,
+              "gateway.cache.kind": cached.kind,
+              [ATTR_GEN_AI_SYSTEM]: firstSupportedTarget.provider,
+              [ATTR_GEN_AI_REQUEST_MODEL]: resolved.alias,
+              [ATTR_GEN_AI_USAGE_INPUT_TOKENS]: cachedPromptTokens,
+              [ATTR_GEN_AI_USAGE_OUTPUT_TOKENS]: cachedCompletionTokens,
+            });
+
+            if (cached.kind === "stream") {
+              const replayStream = createReplaySseStream(cached.rawSse);
+              logRequest({
+                virtualKeyId: virtualKey.id,
+                modelAlias: resolved.alias,
+                resolvedProvider: null,
+                resolvedModel: null,
+                inputTokens: 0,
+                outputTokens: 0,
+                estimatedCostNanodollars: 0,
+                ttftMs: null,
+                statusCode: cached.status,
+                cacheHit: true,
+                fallbackCount: 0,
+                stream: true,
+                errorCode: null,
+              });
+              return c.newResponse(replayStream, cached.status as never, {
+                "Content-Type": "text/event-stream; charset=utf-8",
+                "Cache-Control": "no-cache, no-transform",
+                Connection: "keep-alive",
+                "X-Accel-Buffering": "no",
+                "X-Gateway-Cache": "HIT",
+              });
+            }
+
             logRequest({
               virtualKeyId: virtualKey.id,
               modelAlias: resolved.alias,
@@ -388,40 +560,36 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
               statusCode: cached.status,
               cacheHit: true,
               fallbackCount: 0,
-              stream: true,
+              stream: false,
               errorCode: null,
             });
-            return c.newResponse(replayStream, cached.status as never, {
-              "Content-Type": "text/event-stream; charset=utf-8",
-              "Cache-Control": "no-cache, no-transform",
-              Connection: "keep-alive",
-              "X-Accel-Buffering": "no",
-              "X-Gateway-Cache": "HIT",
-            });
+            c.header("X-Gateway-Cache", "HIT");
+            return c.json(cached.body, cached.status as never);
           }
 
-          logRequest({
-            virtualKeyId: virtualKey.id,
-            modelAlias: resolved.alias,
-            resolvedProvider: null,
-            resolvedModel: null,
-            inputTokens: 0,
-            outputTokens: 0,
-            estimatedCostNanodollars: 0,
-            ttftMs: null,
-            statusCode: cached.status,
-            cacheHit: true,
-            fallbackCount: 0,
-            stream: false,
-            errorCode: null,
-          });
-          c.header("X-Gateway-Cache", "HIT");
-          return c.json(cached.body, cached.status as never);
+          cacheSpan?.setAttributes({ "gateway.cache.hit": false });
+          cacheSpan?.setStatus({ code: SpanStatusCode.OK });
+          cacheSpan?.end();
+          metrics?.recordCacheLookup({ modelAlias: resolved.alias, result: "miss" });
+        } catch (err) {
+          console.error("[gateway:cache] cache lookup failed, bypassing:", err);
+          if (err instanceof Error) {
+            cacheSpan?.recordException(err);
+          }
+          cacheSpan?.setAttributes({ "gateway.cache.hit": false });
+          cacheSpan?.setStatus({ code: SpanStatusCode.ERROR, message: "cache_lookup_failed" });
+          cacheSpan?.end();
+          metrics?.recordCacheLookup({ modelAlias: resolved.alias, result: "miss" });
         }
-      } catch (err) {
-        console.error("[gateway:cache] cache lookup failed, bypassing:", err);
+      } else {
+        cacheSpan?.setAttributes({ "gateway.cache.hit": false });
+        cacheSpan?.setStatus({ code: SpanStatusCode.OK });
+        cacheSpan?.end();
+        metrics?.recordCacheLookup({ modelAlias: resolved.alias, result: "bypass" });
       }
     }
+
+    rootSpan?.setAttributes({ "gateway.cache.hit": false });
 
     const estimate = estimateRequestConsumption({
       request: requestPayload,
@@ -433,14 +601,40 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
 
     let reservation: RateLimitReservation | null = null;
     if (config.rateLimiter) {
+      const rateLimitSpan = tracer?.startSpan(
+        "gateway.rate_limit",
+        {
+          kind: SpanKind.CLIENT,
+          attributes: {
+            "gateway.model_alias": resolved.alias,
+            "gateway.rate_limit.estimated_tokens": estimate.estimatedTotalTokens,
+            "gateway.rate_limit.estimated_cost_nanodollars": estimate.estimatedCostNanodollars,
+          },
+        },
+        rootContext,
+      );
+      const rateLimitContext = rateLimitSpan
+        ? trace.setSpan(rootContext, rateLimitSpan)
+        : rootContext;
+
       try {
-        const admission = await config.rateLimiter.admitAndReserve({
-          virtualKey,
-          estimatedTokens: estimate.estimatedTotalTokens,
-          estimatedCostNanodollars: estimate.estimatedCostNanodollars,
-        });
+        const admission = await context.with(rateLimitContext, () =>
+          config.rateLimiter!.admitAndReserve({
+            virtualKey,
+            estimatedTokens: estimate.estimatedTotalTokens,
+            estimatedCostNanodollars: estimate.estimatedCostNanodollars,
+          }),
+        );
 
         if (!admission.allowed) {
+          rateLimitSpan?.setAttributes({
+            "gateway.rate_limit.allowed": false,
+            "gateway.rate_limit.reason": admission.reason,
+            "gateway.rate_limit.retry_after_seconds": admission.retryAfterSeconds,
+          });
+          rateLimitSpan?.setStatus({ code: SpanStatusCode.ERROR, message: admission.reason });
+          rateLimitSpan?.end();
+
           logRequest({
             virtualKeyId: virtualKey.id,
             modelAlias: resolved.alias,
@@ -468,9 +662,21 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
           );
         }
 
+        rateLimitSpan?.setAttributes({
+          "gateway.rate_limit.allowed": true,
+        });
+        rateLimitSpan?.setStatus({ code: SpanStatusCode.OK });
+        rateLimitSpan?.end();
         reservation = admission.reservation;
       } catch (err) {
         console.error("[gateway:ratelimit] admission check failed:", err);
+        if (err instanceof Error) {
+          rateLimitSpan?.recordException(err);
+        }
+        rateLimitSpan?.setAttributes({ "gateway.rate_limit.allowed": false });
+        rateLimitSpan?.setStatus({ code: SpanStatusCode.ERROR, message: "rate_limiter_unavailable" });
+        rateLimitSpan?.end();
+
         logRequest({
           virtualKeyId: virtualKey.id,
           modelAlias: resolved.alias,
@@ -552,9 +758,12 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
 
     let fallbackCount = 0;
     let lastError: ProviderAdapterError | null = null;
-    let lastCircuitRejection: Extract<CircuitPermit, { allowed: false }> | null = null;
+    let lastCircuitRejection: (Extract<CircuitPermit, { allowed: false }> & { provider: string }) | null = null;
+    let previousFailedProvider: string | null = null;
+    let previousFailureReason: string | null = null;
 
-    for (const target of resolved.targets) {
+    for (let targetIndex = 0; targetIndex < resolved.targets.length; targetIndex++) {
+      const target = resolved.targets[targetIndex]!;
       if (clientDisconnected || c.req.raw.signal.aborted) {
         cleanupOverallAbortLinks();
         scheduleReconcile(0, 0);
@@ -580,18 +789,125 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
         break;
       }
 
+      const isFallbackHop = targetIndex > 0;
+      let hopSpan: Span | undefined;
+      if (isFallbackHop) {
+        const fromProvider = previousFailedProvider ?? "unknown";
+        const reason = previousFailureReason ?? "upstream_error";
+        hopSpan = tracer?.startSpan(
+          "gateway.fallback.hop",
+          {
+            kind: SpanKind.INTERNAL,
+            attributes: {
+              "gateway.fallback.attempt": targetIndex,
+              "gateway.fallback.from_provider": fromProvider,
+              "gateway.fallback.to_provider": target.provider,
+              "gateway.fallback.to_model": target.model,
+              "gateway.fallback.reason": reason,
+              "gateway.model_alias": resolved.alias,
+            },
+          },
+          rootContext,
+        );
+        metrics?.recordFallback({
+          fromProvider,
+          toProvider: target.provider,
+          modelAlias: resolved.alias,
+          reason,
+        });
+      }
+      const attemptParentContext = hopSpan ? trace.setSpan(rootContext, hopSpan) : rootContext;
+
       const adapter = config.providers.get(target.provider);
       if (!adapter) {
+        const skippedSpan = tracer?.startSpan(
+          "gateway.upstream.call",
+          {
+            kind: SpanKind.CLIENT,
+            attributes: {
+              [ATTR_GEN_AI_OPERATION_NAME]: GEN_AI_OPERATION_NAME_VALUE_CHAT,
+              [ATTR_GEN_AI_SYSTEM]: target.provider,
+              [ATTR_GEN_AI_REQUEST_MODEL]: target.model,
+              "gateway.model_alias": resolved.alias,
+              "gateway.hop_index": targetIndex,
+              "gateway.is_fallback": isFallbackHop,
+              [ATTR_ERROR_TYPE]: "provider_not_supported",
+            },
+          },
+          attemptParentContext,
+        );
+        skippedSpan?.setStatus({ code: SpanStatusCode.ERROR, message: "provider_not_supported" });
+        skippedSpan?.end();
+        hopSpan?.setStatus({ code: SpanStatusCode.ERROR, message: "provider_not_supported" });
+        hopSpan?.end();
+        previousFailedProvider = target.provider;
+        previousFailureReason = "provider_not_supported";
         fallbackCount += 1;
         continue;
       }
 
       const permit = config.circuitBreakers?.acquirePermit(target.provider);
       if (permit && !permit.allowed) {
-        lastCircuitRejection = permit;
+        lastCircuitRejection = { ...permit, provider: target.provider };
+        const rejectedSpan = tracer?.startSpan(
+          "gateway.upstream.call",
+          {
+            kind: SpanKind.CLIENT,
+            attributes: {
+              [ATTR_GEN_AI_OPERATION_NAME]: GEN_AI_OPERATION_NAME_VALUE_CHAT,
+              [ATTR_GEN_AI_SYSTEM]: target.provider,
+              [ATTR_GEN_AI_REQUEST_MODEL]: target.model,
+              "gateway.model_alias": resolved.alias,
+              "gateway.hop_index": targetIndex,
+              "gateway.is_fallback": isFallbackHop,
+              "gateway.circuit_breaker.allowed": false,
+              "gateway.circuit_breaker.state": permit.state,
+              [ATTR_ERROR_TYPE]: "circuit_open",
+            },
+          },
+          attemptParentContext,
+        );
+        rejectedSpan?.setStatus({ code: SpanStatusCode.ERROR, message: "circuit_open" });
+        rejectedSpan?.end();
+        hopSpan?.setStatus({ code: SpanStatusCode.ERROR, message: "circuit_open" });
+        hopSpan?.end();
+
+        metrics?.recordProviderAttempt({
+          provider: target.provider,
+          modelAlias: resolved.alias,
+          outcome: "circuit_open",
+          errorReason: "circuit_open",
+          statusCode: 503,
+        });
+
+        previousFailedProvider = target.provider;
+        previousFailureReason = "circuit_open";
         fallbackCount += 1;
         continue;
       }
+
+      const upstreamSpan = tracer?.startSpan(
+        "gateway.upstream.call",
+        {
+          kind: SpanKind.CLIENT,
+          attributes: {
+            [ATTR_GEN_AI_OPERATION_NAME]: GEN_AI_OPERATION_NAME_VALUE_CHAT,
+            [ATTR_GEN_AI_SYSTEM]: target.provider,
+            [ATTR_GEN_AI_REQUEST_MODEL]: target.model,
+            [ATTR_GEN_AI_REQUEST_STREAM]: isStream,
+            "gateway.model_alias": resolved.alias,
+            "gateway.hop_index": targetIndex,
+            "gateway.is_fallback": isFallbackHop,
+          },
+        },
+        attemptParentContext,
+      );
+      const upstreamContext = upstreamSpan
+        ? trace.setSpan(attemptParentContext, upstreamSpan)
+        : attemptParentContext;
+
+      const attemptPassthroughHeaders = new Headers(passthroughHeaders);
+      config.telemetry?.tracing.injectHeaders(upstreamContext, attemptPassthroughHeaders);
 
       const remainingOverallMs = Math.max(1, requestDeadlineMs - Date.now());
       const effectiveTtftMs = Math.max(1, Math.min(configuredTtftMs, remainingOverallMs));
@@ -627,14 +943,16 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
       try {
         const upstreamDispatchAt = performance.now();
 
-        const result = await adapter.chatCompletion({
-          targetModel: target.model,
-          body: requestPayload,
-          stream: isStream,
-          passthroughHeaders,
-          signal: attemptAbortController.signal,
-          fetchImpl: config.fetchImpl,
-        });
+        const result = await context.with(upstreamContext, () =>
+          adapter.chatCompletion({
+            targetModel: target.model,
+            body: requestPayload,
+            stream: isStream,
+            passthroughHeaders: attemptPassthroughHeaders,
+            signal: attemptAbortController.signal,
+            fetchImpl: config.fetchImpl,
+          }),
+        );
 
         const retryAfter = result.headers.get("retry-after");
         const winningPricing = getModelPricing(
@@ -665,12 +983,15 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
           // First SSE byte has arrived within TTFT timeout: commit to this provider and stop TTFT timer.
           // Mid-stream failover never occurs after this point.
           clearTimeout(ttftTimer);
+          upstreamSpan?.addEvent("gen_ai.first_chunk");
 
           const preloadedStream = createPreloadedStream(firstChunk, reader);
           const promptCache = config.promptCache;
           const shouldPersistStream =
             Boolean(cacheKey && promptCache) && result.status >= 200 && result.status < 300;
           const attemptFallbackCount = fallbackCount;
+
+          c.set("deferRootSpanEnd", true);
 
           const downstreamBody = pipeSseResponseStream(preloadedStream, {
             upstreamDispatchAt,
@@ -700,14 +1021,14 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
               clientDisconnected = true;
               overallAbortController.abort(reason);
             },
-            onComplete: (metrics) => {
+            onComplete: (streamMetrics) => {
               cleanupAttemptLink();
               cleanupOverallAbortLinks();
 
               if (permit?.allowed) {
-                if (metrics.aborted) {
+                if (streamMetrics.aborted) {
                   permit.onCancel();
-                } else if (metrics.completed) {
+                } else if (streamMetrics.completed) {
                   permit.onSuccess();
                 } else {
                   permit.onFailure();
@@ -718,13 +1039,13 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
               let actualCompletionTokens = 0;
               let actualTotalTokens = 0;
 
-              if (metrics.usage) {
-                actualPromptTokens = metrics.usage.promptTokens;
-                actualCompletionTokens = metrics.usage.completionTokens;
-                actualTotalTokens = metrics.usage.totalTokens;
-              } else if (metrics.chunkCount > 0) {
+              if (streamMetrics.usage) {
+                actualPromptTokens = streamMetrics.usage.promptTokens;
+                actualCompletionTokens = streamMetrics.usage.completionTokens;
+                actualTotalTokens = streamMetrics.usage.totalTokens;
+              } else if (streamMetrics.chunkCount > 0) {
                 actualPromptTokens = estimate.estimatedPromptTokens;
-                actualCompletionTokens = metrics.estimatedCompletionTokens;
+                actualCompletionTokens = streamMetrics.estimatedCompletionTokens;
                 actualTotalTokens = actualPromptTokens + actualCompletionTokens;
               }
 
@@ -733,10 +1054,83 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
                 actualPromptTokens,
                 actualCompletionTokens,
               );
+              const usdSpend = nanodollarsToUsd(actualCostNanodollars);
 
               if (reservation) {
                 scheduleReconcile(actualTotalTokens, actualCostNanodollars);
               }
+
+              metrics?.recordProviderAttempt({
+                provider: target.provider,
+                modelAlias: resolved.alias,
+                outcome: streamMetrics.aborted
+                  ? "client_abort"
+                  : streamMetrics.completed
+                    ? "success"
+                    : "error",
+                ...(streamMetrics.error ? { errorReason: streamMetrics.error, statusCode: 502 } : {}),
+              });
+
+              if (streamMetrics.ttftMs !== null) {
+                metrics?.recordTtft({
+                  provider: target.provider,
+                  modelAlias: resolved.alias,
+                  ttftSeconds: streamMetrics.ttftMs / 1000,
+                });
+              }
+
+              metrics?.recordTokensAndSpend({
+                provider: target.provider,
+                modelAlias: resolved.alias,
+                inputTokens: actualPromptTokens,
+                outputTokens: actualCompletionTokens,
+                usdSpend,
+              });
+
+              const spanAttributes = {
+                [ATTR_GEN_AI_SYSTEM]: target.provider,
+                [ATTR_GEN_AI_REQUEST_MODEL]: target.model,
+                [ATTR_GEN_AI_RESPONSE_MODEL]: target.model,
+                [ATTR_GEN_AI_USAGE_INPUT_TOKENS]: actualPromptTokens,
+                [ATTR_GEN_AI_USAGE_OUTPUT_TOKENS]: actualCompletionTokens,
+                [ATTR_HTTP_RESPONSE_STATUS_CODE]: streamMetrics.aborted ? 499 : result.status,
+                "gateway.fallback_count": attemptFallbackCount,
+                "gateway.stream.chunk_count": streamMetrics.chunkCount,
+                "gateway.stream.aborted": streamMetrics.aborted,
+                "gateway.estimated_usd_cost": usdSpend,
+                ...(streamMetrics.ttftMs !== null
+                  ? {
+                      [ATTR_GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK]: streamMetrics.ttftMs / 1000,
+                      "gateway.ttft_ms": streamMetrics.ttftMs,
+                    }
+                  : {}),
+              };
+
+              upstreamSpan?.setAttributes(spanAttributes);
+              if (streamMetrics.aborted || !streamMetrics.completed) {
+                const errMsg = streamMetrics.error ?? "stream_aborted";
+                upstreamSpan?.setStatus({ code: SpanStatusCode.ERROR, message: errMsg });
+                hopSpan?.setStatus({ code: SpanStatusCode.ERROR, message: errMsg });
+              } else {
+                upstreamSpan?.setStatus({ code: SpanStatusCode.OK });
+                hopSpan?.setStatus({ code: SpanStatusCode.OK });
+              }
+              upstreamSpan?.end();
+              hopSpan?.end();
+
+              rootSpan?.setAttributes({
+                ...spanAttributes,
+                [ATTR_GEN_AI_REQUEST_MODEL]: resolved.alias,
+                "gateway.upstream_model": target.model,
+              });
+              rootSpan?.endOnce(
+                streamMetrics.aborted || !streamMetrics.completed
+                  ? {
+                      code: SpanStatusCode.ERROR,
+                      message: streamMetrics.error ?? "stream_aborted",
+                    }
+                  : { code: SpanStatusCode.OK },
+              );
 
               logRequest({
                 virtualKeyId: virtualKey.id,
@@ -746,12 +1140,12 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
                 inputTokens: actualPromptTokens,
                 outputTokens: actualCompletionTokens,
                 estimatedCostNanodollars: actualCostNanodollars,
-                ttftMs: metrics.ttftMs,
+                ttftMs: streamMetrics.ttftMs,
                 statusCode: result.status,
                 cacheHit: false,
                 fallbackCount: attemptFallbackCount,
                 stream: true,
-                errorCode: metrics.error ?? (metrics.aborted ? "client_abort" : null),
+                errorCode: streamMetrics.error ?? (streamMetrics.aborted ? "client_abort" : null),
               });
 
               return config.onStreamComplete?.({
@@ -760,7 +1154,7 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
                 provider: target.provider,
                 upstreamModel: target.model,
                 fallbackCount: attemptFallbackCount,
-                ...metrics,
+                ...streamMetrics,
               });
             },
           });
@@ -815,10 +1209,52 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
           actualPromptTokens,
           actualCompletionTokens,
         );
+        const usdSpend = nanodollarsToUsd(actualCostNanodollars);
 
         if (reservation) {
           scheduleReconcile(actualTotalTokens, actualCostNanodollars);
         }
+
+        metrics?.recordProviderAttempt({
+          provider: target.provider,
+          modelAlias: resolved.alias,
+          outcome: "success",
+        });
+        metrics?.recordTokensAndSpend({
+          provider: target.provider,
+          modelAlias: resolved.alias,
+          inputTokens: actualPromptTokens,
+          outputTokens: actualCompletionTokens,
+          usdSpend,
+        });
+
+        const responseModel =
+          typeof result.body.model === "string" && result.body.model.length > 0
+            ? result.body.model
+            : target.model;
+
+        const spanAttributes = {
+          [ATTR_GEN_AI_SYSTEM]: target.provider,
+          [ATTR_GEN_AI_REQUEST_MODEL]: target.model,
+          [ATTR_GEN_AI_RESPONSE_MODEL]: responseModel,
+          [ATTR_GEN_AI_USAGE_INPUT_TOKENS]: actualPromptTokens,
+          [ATTR_GEN_AI_USAGE_OUTPUT_TOKENS]: actualCompletionTokens,
+          [ATTR_HTTP_RESPONSE_STATUS_CODE]: result.status,
+          "gateway.fallback_count": fallbackCount,
+          "gateway.estimated_usd_cost": usdSpend,
+        };
+
+        upstreamSpan?.setAttributes(spanAttributes);
+        upstreamSpan?.setStatus({ code: SpanStatusCode.OK });
+        upstreamSpan?.end();
+        hopSpan?.setStatus({ code: SpanStatusCode.OK });
+        hopSpan?.end();
+
+        rootSpan?.setAttributes({
+          ...spanAttributes,
+          [ATTR_GEN_AI_REQUEST_MODEL]: resolved.alias,
+          "gateway.upstream_model": target.model,
+        });
 
         logRequest({
           virtualKeyId: virtualKey.id,
@@ -856,6 +1292,22 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
           }
           cleanupOverallAbortLinks();
           scheduleReconcile(0, 0);
+
+          upstreamSpan?.setAttributes({
+            [ATTR_HTTP_RESPONSE_STATUS_CODE]: 499,
+            [ATTR_ERROR_TYPE]: "client_abort",
+          });
+          upstreamSpan?.setStatus({ code: SpanStatusCode.ERROR, message: "client_abort" });
+          upstreamSpan?.end();
+          hopSpan?.setStatus({ code: SpanStatusCode.ERROR, message: "client_abort" });
+          hopSpan?.end();
+
+          metrics?.recordProviderAttempt({
+            provider: target.provider,
+            modelAlias: resolved.alias,
+            outcome: "client_abort",
+          });
+
           logRequest({
             virtualKeyId: virtualKey.id,
             modelAlias: resolved.alias,
@@ -907,12 +1359,30 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
           });
         }
 
+        upstreamSpan?.recordException(normalizedError);
+        upstreamSpan?.setAttributes({
+          [ATTR_HTTP_RESPONSE_STATUS_CODE]: normalizedError.status,
+          [ATTR_ERROR_TYPE]: normalizedError.reason,
+          "gateway.error.code": normalizedError.code,
+          "gateway.error.retryable": normalizedError.retryable,
+        });
+        upstreamSpan?.setStatus({ code: SpanStatusCode.ERROR, message: normalizedError.message });
+        upstreamSpan?.end();
+
+        hopSpan?.setStatus({ code: SpanStatusCode.ERROR, message: normalizedError.message });
+        hopSpan?.end();
+
         if (normalizedError.reason === "client_abort") {
           if (permit?.allowed) {
             permit.onCancel();
           }
           cleanupOverallAbortLinks();
           scheduleReconcile(0, 0);
+          metrics?.recordProviderAttempt({
+            provider: target.provider,
+            modelAlias: resolved.alias,
+            outcome: "client_abort",
+          });
           logRequest({
             virtualKeyId: virtualKey.id,
             modelAlias: resolved.alias,
@@ -931,12 +1401,25 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
           return c.body(null, 499 as never);
         }
 
+        metrics?.recordProviderAttempt({
+          provider: target.provider,
+          modelAlias: resolved.alias,
+          outcome: "error",
+          errorReason: normalizedError.reason,
+          statusCode: normalizedError.status,
+        });
+
         if (!normalizedError.retryable) {
           if (permit?.allowed) {
             permit.onCancel();
           }
           cleanupOverallAbortLinks();
           scheduleReconcile(0, 0);
+          rootSpan?.setAttributes({
+            [ATTR_GEN_AI_SYSTEM]: target.provider,
+            "gateway.fallback_count": fallbackCount,
+            "gateway.error.code": normalizedError.code,
+          });
           logRequest({
             virtualKeyId: virtualKey.id,
             modelAlias: resolved.alias,
@@ -965,6 +1448,8 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
           permit.onFailure();
         }
         lastError = normalizedError;
+        previousFailedProvider = target.provider;
+        previousFailureReason = normalizedError.reason;
         fallbackCount += 1;
       }
     }
@@ -972,7 +1457,12 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
     cleanupOverallAbortLinks();
     scheduleReconcile(0, 0);
 
+    rootSpan?.setAttributes({
+      "gateway.fallback_count": fallbackCount,
+    });
+
     if (lastError) {
+      rootSpan?.setAttributes({ "gateway.error.code": lastError.code });
       logRequest({
         virtualKeyId: virtualKey.id,
         modelAlias: resolved.alias,
@@ -996,6 +1486,7 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
     }
 
     if (lastCircuitRejection) {
+      rootSpan?.setAttributes({ "gateway.error.code": "circuit_open" });
       logRequest({
         virtualKeyId: virtualKey.id,
         modelAlias: resolved.alias,
@@ -1023,6 +1514,31 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
       );
     }
 
+    if (overallTimedOut) {
+      rootSpan?.setAttributes({ "gateway.error.code": "upstream_timeout" });
+      logRequest({
+        virtualKeyId: virtualKey.id,
+        modelAlias: resolved.alias,
+        resolvedProvider: null,
+        resolvedModel: null,
+        inputTokens: 0,
+        outputTokens: 0,
+        estimatedCostNanodollars: 0,
+        ttftMs: null,
+        statusCode: 504,
+        cacheHit: false,
+        fallbackCount,
+        stream: isStream,
+        errorCode: "upstream_timeout",
+      });
+      c.header("X-Gateway-Cache", "MISS");
+      return c.json(
+        openAiError("Upstream request timed out", "server_error", "upstream_timeout"),
+        504,
+      );
+    }
+
+    rootSpan?.setAttributes({ "gateway.error.code": "upstream_unavailable" });
     logRequest({
       virtualKeyId: virtualKey.id,
       modelAlias: resolved.alias,

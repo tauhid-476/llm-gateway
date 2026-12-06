@@ -128,7 +128,7 @@ export function createOpenAiCompatibleAdapter(
 
       for (const [key, value] of request.passthroughHeaders.entries()) {
         const lower = key.toLowerCase();
-        if (lower === "x-request-id") {
+        if (lower === "x-request-id" || lower === "traceparent" || lower === "tracestate") {
           forwardHeaders.set(key, value);
         } else if (options.forwardMockHeaders && lower.startsWith("x-mock-")) {
           forwardHeaders.set(key, value);

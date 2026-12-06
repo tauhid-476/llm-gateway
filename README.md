@@ -16,25 +16,31 @@ OpenAI-compatible LLM Gateway & Observability Proxy built with TypeScript, Node.
    pnpm install
    ```
 
-2. Boot the full Docker Compose stack (PostgreSQL, Redis, Mock LLM, and Hono Gateway):
+2. Boot the full Docker Compose stack (PostgreSQL, Redis, Mock LLM, Hono Gateway, Jaeger, Prometheus, and Grafana):
 
    ```bash
    docker compose up -d --build --wait
    ```
 
-3. Verify service health:
+3. Verify service health and observability endpoints:
 
    ```bash
    curl http://localhost:8080/health
+   curl http://localhost:8080/metrics
    ```
 
-4. Send a non-streaming chat completion request:
+   - **Jaeger UI (Distributed Traces):** http://localhost:16686
+   - **Prometheus UI (Metrics & Targets):** http://localhost:9090
+   - **Grafana UI (Pre-provisioned Gateway Dashboard):** http://localhost:3001 (`admin` / `admin`)
+
+4. Send a chat completion request (requires an active virtual key):
 
    ```bash
    curl http://localhost:8080/v1/chat/completions \
+     -H "Authorization: Bearer <virtual-key>" \
      -H "Content-Type: application/json" \
      -d '{
-       "model": "gpt-4o-mini",
+       "model": "fast",
        "messages": [{"role": "user", "content": "Hello gateway!"}]
      }'
    ```

@@ -1,3 +1,10 @@
+import { context, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api";
+import type { SpanExporter } from "@opentelemetry/sdk-trace";
+import {
+  ATTR_HTTP_REQUEST_METHOD,
+  ATTR_HTTP_RESPONSE_STATUS_CODE,
+  ATTR_URL_PATH,
+} from "@opentelemetry/semantic-conventions";
 import { Hono } from "hono";
 import type { Redis } from "ioredis";
 import type { Pool } from "pg";
@@ -6,6 +13,11 @@ import type { GatewayConfig } from "./config.js";
 import { createDb, type GatewayDatabase } from "./db.js";
 import { createPostgresRequestLogger, type RequestLogger } from "./logging/index.js";
 import { createVirtualKeyAuthMiddleware, type GatewayAuthVariables } from "./middleware/auth.js";
+import {
+  createGatewayTelemetry,
+  manageSpan,
+  type GatewayTelemetry,
+} from "./observability/index.js";
 import { createProviderRegistry, type ProviderRegistry } from "./providers/index.js";
 import {
   createRedisRateLimiter,
@@ -20,6 +32,7 @@ import {
 } from "./resilience/index.js";
 import { createChatCompletionsHandler, type StreamCompletionEvent } from "./routes/chat.js";
 import { createHealthHandler } from "./routes/health.js";
+import { createMetricsHandler } from "./routes/metrics.js";
 
 export interface GatewayAppDependencies {
   config: GatewayConfig;
@@ -31,6 +44,8 @@ export interface GatewayAppDependencies {
   promptCache?: PromptCache;
   circuitBreakers?: CircuitBreakerRegistry;
   requestLogger?: RequestLogger;
+  telemetry?: GatewayTelemetry;
+  spanExporter?: SpanExporter;
   pricingOverrides?: Record<string, ModelPricing>;
   fetchImpl?: typeof fetch;
   onStreamComplete?: (event: StreamCompletionEvent) => void | Promise<void>;
@@ -48,6 +63,16 @@ export function createGatewayApp(deps: GatewayAppDependencies): Hono<{
     createProviderRegistry({
       config: deps.config,
       fetchImpl: deps.fetchImpl,
+    });
+  const telemetry =
+    deps.telemetry ??
+    createGatewayTelemetry({
+      serviceName: deps.config.otelServiceName,
+      otlpEndpoint: deps.config.otelExporterOtlpEndpoint,
+      spanExporter: deps.spanExporter,
+      useSimpleSpanProcessor: Boolean(deps.spanExporter),
+      tracingEnabled: deps.config.otelTracesEnabled,
+      initialProviders: providers.list(),
     });
   const rateLimiter =
     deps.rateLimiter ??
@@ -72,7 +97,10 @@ export function createGatewayApp(deps: GatewayAppDependencies): Hono<{
       cooldownMs: deps.config.circuitBreakerCooldownMs,
       halfOpenMaxProbes: deps.config.circuitBreakerHalfOpenMaxProbes,
       halfOpenSuccessThreshold: deps.config.circuitBreakerHalfOpenSuccessThreshold,
-      onStateChange: deps.onCircuitStateChange,
+      onStateChange: (event) => {
+        telemetry.metrics.recordCircuitStateChange(event);
+        deps.onCircuitStateChange?.(event);
+      },
     });
   const requestLogger =
     deps.requestLogger ??
@@ -92,10 +120,65 @@ export function createGatewayApp(deps: GatewayAppDependencies): Hono<{
     }),
   );
 
+  app.get(
+    "/metrics",
+    createMetricsHandler({
+      metrics: telemetry.metrics,
+      circuitBreakers,
+    }),
+  );
+
+  app.use("/v1/chat/completions", async (c, next) => {
+    const requestStartedAt = performance.now();
+    c.set("requestStartedAt", requestStartedAt);
+
+    const parentContext = telemetry.tracing.extractParentContext(c.req.raw.headers);
+    const rawRootSpan = telemetry.tracing.tracer.startSpan(
+      "POST /v1/chat/completions",
+      {
+        kind: SpanKind.SERVER,
+        attributes: {
+          [ATTR_HTTP_REQUEST_METHOD]: c.req.method,
+          [ATTR_URL_PATH]: "/v1/chat/completions",
+        },
+      },
+      parentContext,
+    );
+    const rootSpan = manageSpan(rawRootSpan);
+    const traceContext = trace.setSpan(parentContext, rawRootSpan);
+    c.set("rootSpan", rootSpan);
+    c.set("traceContext", traceContext);
+    c.set("deferRootSpanEnd", false);
+
+    try {
+      await context.with(traceContext, () => next());
+    } catch (err) {
+      rootSpan.recordError(err);
+      rootSpan.endOnce({
+        code: SpanStatusCode.ERROR,
+        message: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
+    }
+
+    if (!c.get("deferRootSpanEnd")) {
+      const status = c.res?.status ?? 200;
+      rootSpan.setAttributes({
+        [ATTR_HTTP_RESPONSE_STATUS_CODE]: status,
+      });
+      rootSpan.endOnce(
+        status >= 500
+          ? { code: SpanStatusCode.ERROR, message: `HTTP ${status}` }
+          : undefined,
+      );
+    }
+  });
+
   app.use(
     "/v1/chat/completions",
     createVirtualKeyAuthMiddleware(db, {
       requestLogger,
+      telemetry,
     }),
   );
 
@@ -110,6 +193,7 @@ export function createGatewayApp(deps: GatewayAppDependencies): Hono<{
       rateLimiter,
       promptCache,
       requestLogger,
+      telemetry,
       pricingOverrides: deps.pricingOverrides,
       upstreamSecrets: [deps.config.openaiApiKey, deps.config.geminiApiKey],
       fetchImpl: deps.fetchImpl,

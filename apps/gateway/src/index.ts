@@ -4,6 +4,7 @@ import { loadConfig } from "./config.js";
 import { createDb, createPostgresPool } from "./db.js";
 import { runMigrations } from "./db/migrate.js";
 import { seedDefaultAliases } from "./db/seed.js";
+import { createPostgresRequestLogger } from "./logging/index.js";
 import { createRedisClient } from "./redis.js";
 
 const config = loadConfig();
@@ -14,11 +15,19 @@ const redis = createRedisClient(config.redisUrl);
 await runMigrations(db);
 await seedDefaultAliases(db);
 
+const requestLogger = createPostgresRequestLogger({
+  db,
+  batchSize: config.requestLogBatchSize,
+  flushIntervalMs: config.requestLogFlushIntervalMs,
+  maxBufferSize: config.requestLogMaxBufferSize,
+});
+
 const app = createGatewayApp({
   config,
   postgres,
   redis,
   db,
+  requestLogger,
 });
 
 const server = serve(
@@ -37,10 +46,16 @@ const shutdown = async (signal: string) => {
   shuttingDown = true;
   console.log(`[gateway] received ${signal}, shutting down...`);
 
+  await new Promise<void>((resolve) => {
+    server.close(() => resolve());
+    if ("closeIdleConnections" in server && typeof server.closeIdleConnections === "function") {
+      server.closeIdleConnections();
+    }
+  });
+
+  await requestLogger.shutdown();
+
   await Promise.allSettled([
-    new Promise<void>((resolve) => {
-      server.close(() => resolve());
-    }),
     postgres.end(),
     redis.quit().catch(() => redis.disconnect()),
   ]);

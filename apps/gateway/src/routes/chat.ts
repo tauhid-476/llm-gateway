@@ -2,6 +2,7 @@ import type { Context } from "hono";
 import { createReplaySseStream, type PromptCache } from "../cache/index.js";
 import type { GatewayDatabase } from "../db.js";
 import { openAiError, sanitizeSecretStrings } from "../errors.js";
+import type { RequestLogInput, RequestLogger } from "../logging/index.js";
 import type { GatewayAuthVariables } from "../middleware/auth.js";
 import {
   isTimeoutError,
@@ -40,6 +41,7 @@ export interface ChatRouteConfig {
   defaultMaxTokens?: number;
   rateLimiter?: RedisRateLimiter;
   promptCache?: PromptCache;
+  requestLogger?: RequestLogger;
   pricingOverrides?: Record<string, ModelPricing>;
   upstreamSecrets?: Array<string | undefined>;
   fetchImpl?: typeof fetch;
@@ -151,15 +153,49 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
   const defaultMaxTokens = config.defaultMaxTokens ?? 1024;
 
   return async (c: Context<{ Variables: GatewayAuthVariables }>) => {
+    const requestStartedAt = c.get("requestStartedAt") ?? performance.now();
+    const virtualKey = c.get("virtualKey");
+    const virtualKeyId = virtualKey?.id ?? null;
+
+    const logRequest = (
+      entry: Omit<RequestLogInput, "totalLatencyMs"> & { totalLatencyMs?: number },
+    ) => {
+      config.requestLogger?.enqueue({
+        ...entry,
+        totalLatencyMs: entry.totalLatencyMs ?? Math.max(0, performance.now() - requestStartedAt),
+      });
+    };
+
     let body: ChatCompletionPayload;
     try {
       body = await c.req.json<ChatCompletionPayload>();
     } catch {
+      logRequest({
+        virtualKeyId,
+        modelAlias: null,
+        resolvedProvider: null,
+        inputTokens: 0,
+        outputTokens: 0,
+        estimatedCostNanodollars: 0,
+        ttftMs: null,
+        statusCode: 400,
+        cacheHit: false,
+        fallbackCount: 0,
+        stream: false,
+        errorCode: "invalid_json",
+      });
       return c.json(
         openAiError("Invalid JSON in request body", "invalid_request_error", "invalid_json"),
         400,
       );
     }
+
+    const rawModelAlias =
+      body && typeof body === "object" && !Array.isArray(body) && typeof body.model === "string"
+        ? body.model.trim() || null
+        : null;
+    const isStreamRequested =
+      body && typeof body === "object" && !Array.isArray(body) && body.stream === true;
 
     if (
       !body ||
@@ -168,6 +204,20 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
       !Array.isArray(body.messages) ||
       body.messages.length === 0
     ) {
+      logRequest({
+        virtualKeyId,
+        modelAlias: rawModelAlias,
+        resolvedProvider: null,
+        inputTokens: 0,
+        outputTokens: 0,
+        estimatedCostNanodollars: 0,
+        ttftMs: null,
+        statusCode: 400,
+        cacheHit: false,
+        fallbackCount: 0,
+        stream: isStreamRequested,
+        errorCode: "invalid_messages",
+      });
       return c.json(
         openAiError(
           "'messages' is required and must be a non-empty array",
@@ -180,6 +230,20 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
     }
 
     if (typeof body.model !== "string" || body.model.trim().length === 0) {
+      logRequest({
+        virtualKeyId,
+        modelAlias: null,
+        resolvedProvider: null,
+        inputTokens: 0,
+        outputTokens: 0,
+        estimatedCostNanodollars: 0,
+        ttftMs: null,
+        statusCode: 400,
+        cacheHit: false,
+        fallbackCount: 0,
+        stream: isStreamRequested,
+        errorCode: "invalid_model",
+      });
       return c.json(
         openAiError(
           "'model' is required and must be a non-empty string",
@@ -192,6 +256,20 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
     }
 
     if (body.stream !== undefined && body.stream !== null && typeof body.stream !== "boolean") {
+      logRequest({
+        virtualKeyId,
+        modelAlias: body.model.trim(),
+        resolvedProvider: null,
+        inputTokens: 0,
+        outputTokens: 0,
+        estimatedCostNanodollars: 0,
+        ttftMs: null,
+        statusCode: 400,
+        cacheHit: false,
+        fallbackCount: 0,
+        stream: false,
+        errorCode: "invalid_stream",
+      });
       return c.json(
         openAiError(
           "'stream' must be a boolean",
@@ -204,10 +282,25 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
     }
 
     const requestedAlias = body.model.trim();
+    const isStream = body.stream === true;
     let resolved: ResolvedModelAlias | null;
     try {
       resolved = await resolveModelAlias(config.db, requestedAlias);
     } catch {
+      logRequest({
+        virtualKeyId,
+        modelAlias: requestedAlias,
+        resolvedProvider: null,
+        inputTokens: 0,
+        outputTokens: 0,
+        estimatedCostNanodollars: 0,
+        ttftMs: null,
+        statusCode: 503,
+        cacheHit: false,
+        fallbackCount: 0,
+        stream: isStream,
+        errorCode: "routing_unavailable",
+      });
       return c.json(
         openAiError(
           "Model routing service is temporarily unavailable",
@@ -219,6 +312,20 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
     }
 
     if (!resolved) {
+      logRequest({
+        virtualKeyId,
+        modelAlias: requestedAlias,
+        resolvedProvider: null,
+        inputTokens: 0,
+        outputTokens: 0,
+        estimatedCostNanodollars: 0,
+        ttftMs: null,
+        statusCode: 404,
+        cacheHit: false,
+        fallbackCount: 0,
+        stream: isStream,
+        errorCode: "model_not_found",
+      });
       return c.json(
         openAiError(
           `Unknown model alias '${requestedAlias}'. No active routing policy found.`,
@@ -232,6 +339,20 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
 
     const firstSupportedTarget = resolved.targets.find((t) => Boolean(config.providers.get(t.provider)));
     if (!firstSupportedTarget) {
+      logRequest({
+        virtualKeyId,
+        modelAlias: resolved.alias,
+        resolvedProvider: null,
+        inputTokens: 0,
+        outputTokens: 0,
+        estimatedCostNanodollars: 0,
+        ttftMs: null,
+        statusCode: 501,
+        cacheHit: false,
+        fallbackCount: 0,
+        stream: isStream,
+        errorCode: "provider_not_supported",
+      });
       return c.json(
         openAiError(
           `Upstream provider '${resolved.target.provider}' is not supported yet`,
@@ -242,7 +363,6 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
       );
     }
 
-    const virtualKey = c.get("virtualKey");
     const requestPayload = body as OpenAiChatCompletionRequest;
 
     const cacheKey =
@@ -256,6 +376,21 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
         if (cached) {
           if (cached.kind === "stream") {
             const replayStream = createReplaySseStream(cached.rawSse);
+            logRequest({
+              virtualKeyId: virtualKey.id,
+              modelAlias: resolved.alias,
+              resolvedProvider: null,
+              resolvedModel: null,
+              inputTokens: 0,
+              outputTokens: 0,
+              estimatedCostNanodollars: 0,
+              ttftMs: null,
+              statusCode: cached.status,
+              cacheHit: true,
+              fallbackCount: 0,
+              stream: true,
+              errorCode: null,
+            });
             return c.newResponse(replayStream, cached.status as never, {
               "Content-Type": "text/event-stream; charset=utf-8",
               "Cache-Control": "no-cache, no-transform",
@@ -265,6 +400,21 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
             });
           }
 
+          logRequest({
+            virtualKeyId: virtualKey.id,
+            modelAlias: resolved.alias,
+            resolvedProvider: null,
+            resolvedModel: null,
+            inputTokens: 0,
+            outputTokens: 0,
+            estimatedCostNanodollars: 0,
+            ttftMs: null,
+            statusCode: cached.status,
+            cacheHit: true,
+            fallbackCount: 0,
+            stream: false,
+            errorCode: null,
+          });
           c.header("X-Gateway-Cache", "HIT");
           return c.json(cached.body, cached.status as never);
         }
@@ -291,6 +441,21 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
         });
 
         if (!admission.allowed) {
+          logRequest({
+            virtualKeyId: virtualKey.id,
+            modelAlias: resolved.alias,
+            resolvedProvider: null,
+            resolvedModel: null,
+            inputTokens: 0,
+            outputTokens: 0,
+            estimatedCostNanodollars: 0,
+            ttftMs: null,
+            statusCode: 429,
+            cacheHit: false,
+            fallbackCount: 0,
+            stream: isStream,
+            errorCode: admission.reason,
+          });
           c.header("Retry-After", String(admission.retryAfterSeconds));
           c.header("X-Gateway-Cache", "MISS");
           return c.json(
@@ -306,6 +471,21 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
         reservation = admission.reservation;
       } catch (err) {
         console.error("[gateway:ratelimit] admission check failed:", err);
+        logRequest({
+          virtualKeyId: virtualKey.id,
+          modelAlias: resolved.alias,
+          resolvedProvider: null,
+          resolvedModel: null,
+          inputTokens: 0,
+          outputTokens: 0,
+          estimatedCostNanodollars: 0,
+          ttftMs: null,
+          statusCode: 503,
+          cacheHit: false,
+          fallbackCount: 0,
+          stream: isStream,
+          errorCode: "rate_limiter_unavailable",
+        });
         c.header("X-Gateway-Cache", "MISS");
         return c.json(
           openAiError(
@@ -378,6 +558,21 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
       if (clientDisconnected || c.req.raw.signal.aborted) {
         cleanupOverallAbortLinks();
         scheduleReconcile(0, 0);
+        logRequest({
+          virtualKeyId: virtualKey.id,
+          modelAlias: resolved.alias,
+          resolvedProvider: null,
+          resolvedModel: null,
+          inputTokens: 0,
+          outputTokens: 0,
+          estimatedCostNanodollars: 0,
+          ttftMs: null,
+          statusCode: 499,
+          cacheHit: false,
+          fallbackCount,
+          stream: isStream,
+          errorCode: "client_abort",
+        });
         return c.body(null, 499 as never);
       }
 
@@ -435,7 +630,7 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
         const result = await adapter.chatCompletion({
           targetModel: target.model,
           body: requestPayload,
-          stream: body.stream === true,
+          stream: isStream,
           passthroughHeaders,
           signal: attemptAbortController.signal,
           fetchImpl: config.fetchImpl,
@@ -519,28 +714,45 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
                 }
               }
 
+              let actualPromptTokens = 0;
+              let actualCompletionTokens = 0;
+              let actualTotalTokens = 0;
+
+              if (metrics.usage) {
+                actualPromptTokens = metrics.usage.promptTokens;
+                actualCompletionTokens = metrics.usage.completionTokens;
+                actualTotalTokens = metrics.usage.totalTokens;
+              } else if (metrics.chunkCount > 0) {
+                actualPromptTokens = estimate.estimatedPromptTokens;
+                actualCompletionTokens = metrics.estimatedCompletionTokens;
+                actualTotalTokens = actualPromptTokens + actualCompletionTokens;
+              }
+
+              const actualCostNanodollars = calculateCostNanodollars(
+                winningPricing,
+                actualPromptTokens,
+                actualCompletionTokens,
+              );
+
               if (reservation) {
-                let actualPromptTokens = 0;
-                let actualCompletionTokens = 0;
-                let actualTotalTokens = 0;
-
-                if (metrics.usage) {
-                  actualPromptTokens = metrics.usage.promptTokens;
-                  actualCompletionTokens = metrics.usage.completionTokens;
-                  actualTotalTokens = metrics.usage.totalTokens;
-                } else if (metrics.chunkCount > 0) {
-                  actualPromptTokens = estimate.estimatedPromptTokens;
-                  actualCompletionTokens = metrics.estimatedCompletionTokens;
-                  actualTotalTokens = actualPromptTokens + actualCompletionTokens;
-                }
-
-                const actualCostNanodollars = calculateCostNanodollars(
-                  winningPricing,
-                  actualPromptTokens,
-                  actualCompletionTokens,
-                );
                 scheduleReconcile(actualTotalTokens, actualCostNanodollars);
               }
+
+              logRequest({
+                virtualKeyId: virtualKey.id,
+                modelAlias: resolved.alias,
+                resolvedProvider: target.provider,
+                resolvedModel: target.model,
+                inputTokens: actualPromptTokens,
+                outputTokens: actualCompletionTokens,
+                estimatedCostNanodollars: actualCostNanodollars,
+                ttftMs: metrics.ttftMs,
+                statusCode: result.status,
+                cacheHit: false,
+                fallbackCount: attemptFallbackCount,
+                stream: true,
+                errorCode: metrics.error ?? (metrics.aborted ? "client_abort" : null),
+              });
 
               return config.onStreamComplete?.({
                 virtualKeyId: virtualKey.id,
@@ -593,19 +805,36 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
           }
         }
 
+        const actualPromptTokens = result.usage?.prompt_tokens ?? estimate.estimatedPromptTokens;
+        const actualCompletionTokens =
+          result.usage?.completion_tokens ?? estimateChoiceTextTokens(result.body);
+        const actualTotalTokens =
+          result.usage?.total_tokens ?? actualPromptTokens + actualCompletionTokens;
+        const actualCostNanodollars = calculateCostNanodollars(
+          winningPricing,
+          actualPromptTokens,
+          actualCompletionTokens,
+        );
+
         if (reservation) {
-          const actualPromptTokens = result.usage?.prompt_tokens ?? estimate.estimatedPromptTokens;
-          const actualCompletionTokens =
-            result.usage?.completion_tokens ?? estimateChoiceTextTokens(result.body);
-          const actualTotalTokens =
-            result.usage?.total_tokens ?? actualPromptTokens + actualCompletionTokens;
-          const actualCostNanodollars = calculateCostNanodollars(
-            winningPricing,
-            actualPromptTokens,
-            actualCompletionTokens,
-          );
           scheduleReconcile(actualTotalTokens, actualCostNanodollars);
         }
+
+        logRequest({
+          virtualKeyId: virtualKey.id,
+          modelAlias: resolved.alias,
+          resolvedProvider: target.provider,
+          resolvedModel: target.model,
+          inputTokens: actualPromptTokens,
+          outputTokens: actualCompletionTokens,
+          estimatedCostNanodollars: actualCostNanodollars,
+          ttftMs: null,
+          statusCode: result.status,
+          cacheHit: false,
+          fallbackCount,
+          stream: false,
+          errorCode: null,
+        });
 
         if (retryAfter) {
           c.header("Retry-After", retryAfter);
@@ -627,6 +856,21 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
           }
           cleanupOverallAbortLinks();
           scheduleReconcile(0, 0);
+          logRequest({
+            virtualKeyId: virtualKey.id,
+            modelAlias: resolved.alias,
+            resolvedProvider: target.provider,
+            resolvedModel: target.model,
+            inputTokens: 0,
+            outputTokens: 0,
+            estimatedCostNanodollars: 0,
+            ttftMs: null,
+            statusCode: 499,
+            cacheHit: false,
+            fallbackCount,
+            stream: isStream,
+            errorCode: "client_abort",
+          });
           return c.body(null, 499 as never);
         }
 
@@ -669,6 +913,21 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
           }
           cleanupOverallAbortLinks();
           scheduleReconcile(0, 0);
+          logRequest({
+            virtualKeyId: virtualKey.id,
+            modelAlias: resolved.alias,
+            resolvedProvider: target.provider,
+            resolvedModel: target.model,
+            inputTokens: 0,
+            outputTokens: 0,
+            estimatedCostNanodollars: 0,
+            ttftMs: null,
+            statusCode: 499,
+            cacheHit: false,
+            fallbackCount,
+            stream: isStream,
+            errorCode: "client_abort",
+          });
           return c.body(null, 499 as never);
         }
 
@@ -678,6 +937,21 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
           }
           cleanupOverallAbortLinks();
           scheduleReconcile(0, 0);
+          logRequest({
+            virtualKeyId: virtualKey.id,
+            modelAlias: resolved.alias,
+            resolvedProvider: target.provider,
+            resolvedModel: target.model,
+            inputTokens: 0,
+            outputTokens: 0,
+            estimatedCostNanodollars: 0,
+            ttftMs: null,
+            statusCode: normalizedError.status,
+            cacheHit: false,
+            fallbackCount,
+            stream: isStream,
+            errorCode: normalizedError.code,
+          });
           if (normalizedError.retryAfter) {
             c.header("Retry-After", normalizedError.retryAfter);
           }
@@ -699,6 +973,21 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
     scheduleReconcile(0, 0);
 
     if (lastError) {
+      logRequest({
+        virtualKeyId: virtualKey.id,
+        modelAlias: resolved.alias,
+        resolvedProvider: null,
+        resolvedModel: null,
+        inputTokens: 0,
+        outputTokens: 0,
+        estimatedCostNanodollars: 0,
+        ttftMs: null,
+        statusCode: lastError.status,
+        cacheHit: false,
+        fallbackCount,
+        stream: isStream,
+        errorCode: lastError.code,
+      });
       if (lastError.retryAfter) {
         c.header("Retry-After", lastError.retryAfter);
       }
@@ -707,6 +996,21 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
     }
 
     if (lastCircuitRejection) {
+      logRequest({
+        virtualKeyId: virtualKey.id,
+        modelAlias: resolved.alias,
+        resolvedProvider: null,
+        resolvedModel: null,
+        inputTokens: 0,
+        outputTokens: 0,
+        estimatedCostNanodollars: 0,
+        ttftMs: null,
+        statusCode: 503,
+        cacheHit: false,
+        fallbackCount,
+        stream: isStream,
+        errorCode: "circuit_open",
+      });
       c.header("Retry-After", String(lastCircuitRejection.retryAfterSeconds));
       c.header("X-Gateway-Cache", "MISS");
       return c.json(
@@ -719,6 +1023,21 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
       );
     }
 
+    logRequest({
+      virtualKeyId: virtualKey.id,
+      modelAlias: resolved.alias,
+      resolvedProvider: null,
+      resolvedModel: null,
+      inputTokens: 0,
+      outputTokens: 0,
+      estimatedCostNanodollars: 0,
+      ttftMs: null,
+      statusCode: 502,
+      cacheHit: false,
+      fallbackCount,
+      stream: isStream,
+      errorCode: "upstream_unavailable",
+    });
     c.header("X-Gateway-Cache", "MISS");
     return c.json(
       openAiError(

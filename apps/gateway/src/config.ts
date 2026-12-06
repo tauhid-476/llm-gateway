@@ -17,6 +17,9 @@ export interface GatewayConfig {
   circuitBreakerCooldownMs: number;
   circuitBreakerHalfOpenMaxProbes: number;
   circuitBreakerHalfOpenSuccessThreshold: number;
+  requestLogBatchSize: number;
+  requestLogFlushIntervalMs: number;
+  requestLogMaxBufferSize: number;
   openaiApiKey?: string;
   geminiApiKey?: string;
 }
@@ -93,6 +96,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
       env.CIRCUIT_BREAKER_HALF_OPEN_SUCCESS_THRESHOLD,
       1,
     ),
+    requestLogBatchSize: parsePositiveInt(env.REQUEST_LOG_BATCH_SIZE, 50),
+    requestLogFlushIntervalMs: parsePositiveInt(env.REQUEST_LOG_FLUSH_INTERVAL_MS, 100),
+    requestLogMaxBufferSize: parsePositiveInt(env.REQUEST_LOG_MAX_BUFFER_SIZE, 10000),
     openaiApiKey: optionalSecret(env.OPENAI_API_KEY),
     geminiApiKey: optionalSecret(env.GEMINI_API_KEY),
   };

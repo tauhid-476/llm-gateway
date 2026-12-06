@@ -8,6 +8,13 @@
       "when": 1796477307671,
       "tag": "0000_eminent_starhawk",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1796537289943,
+      "tag": "0001_charming_shatterstar",
+      "breakpoints": true
     }
   ]
 }

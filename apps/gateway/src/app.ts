@@ -4,6 +4,7 @@ import type { Pool } from "pg";
 import { createRedisPromptCache, type PromptCache } from "./cache/index.js";
 import type { GatewayConfig } from "./config.js";
 import { createDb, type GatewayDatabase } from "./db.js";
+import { createPostgresRequestLogger, type RequestLogger } from "./logging/index.js";
 import { createVirtualKeyAuthMiddleware, type GatewayAuthVariables } from "./middleware/auth.js";
 import { createProviderRegistry, type ProviderRegistry } from "./providers/index.js";
 import {
@@ -29,6 +30,7 @@ export interface GatewayAppDependencies {
   rateLimiter?: RedisRateLimiter;
   promptCache?: PromptCache;
   circuitBreakers?: CircuitBreakerRegistry;
+  requestLogger?: RequestLogger;
   pricingOverrides?: Record<string, ModelPricing>;
   fetchImpl?: typeof fetch;
   onStreamComplete?: (event: StreamCompletionEvent) => void | Promise<void>;
@@ -72,6 +74,14 @@ export function createGatewayApp(deps: GatewayAppDependencies): Hono<{
       halfOpenSuccessThreshold: deps.config.circuitBreakerHalfOpenSuccessThreshold,
       onStateChange: deps.onCircuitStateChange,
     });
+  const requestLogger =
+    deps.requestLogger ??
+    createPostgresRequestLogger({
+      db,
+      batchSize: deps.config.requestLogBatchSize,
+      flushIntervalMs: deps.config.requestLogFlushIntervalMs,
+      maxBufferSize: deps.config.requestLogMaxBufferSize,
+    });
 
   app.get(
     "/health",
@@ -82,7 +92,12 @@ export function createGatewayApp(deps: GatewayAppDependencies): Hono<{
     }),
   );
 
-  app.use("/v1/chat/completions", createVirtualKeyAuthMiddleware(db));
+  app.use(
+    "/v1/chat/completions",
+    createVirtualKeyAuthMiddleware(db, {
+      requestLogger,
+    }),
+  );
 
   app.post(
     "/v1/chat/completions",
@@ -94,6 +109,7 @@ export function createGatewayApp(deps: GatewayAppDependencies): Hono<{
       defaultMaxTokens: deps.config.defaultMaxTokens,
       rateLimiter,
       promptCache,
+      requestLogger,
       pricingOverrides: deps.pricingOverrides,
       upstreamSecrets: [deps.config.openaiApiKey, deps.config.geminiApiKey],
       fetchImpl: deps.fetchImpl,

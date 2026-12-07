@@ -151,6 +151,35 @@ export function createGatewayApp(deps: GatewayAppDependencies): Hono<{
     }),
   );
 
+  app.use(
+    "/v1/chat/completions",
+    cors({
+      origin: "*",
+      allowMethods: ["POST", "OPTIONS"],
+      allowHeaders: [
+        "Authorization",
+        "Content-Type",
+        "X-Request-Id",
+        "X-Mock-Status",
+        "X-Mock-Retry-After",
+        "X-Mock-Stream",
+        "X-Mock-Ttft-Ms",
+        "X-Mock-Chunk-Delay-Ms",
+        "X-Mock-Response",
+        "X-Mock-Error-Message",
+        "X-Mock-Prompt-Tokens",
+        "X-Mock-Completion-Tokens",
+      ],
+      exposeHeaders: [
+        "X-Gateway-Cache",
+        "X-Gateway-Provider",
+        "X-Gateway-Fallback-Count",
+        "X-Gateway-Trace-Id",
+        "Retry-After",
+      ],
+    }),
+  );
+
   app.use("/v1/chat/completions", async (c, next) => {
     const requestStartedAt = performance.now();
     c.set("requestStartedAt", requestStartedAt);
@@ -169,6 +198,11 @@ export function createGatewayApp(deps: GatewayAppDependencies): Hono<{
     );
     const rootSpan = manageSpan(rawRootSpan);
     const traceContext = trace.setSpan(parentContext, rawRootSpan);
+    const rootSpanContext = rawRootSpan.spanContext();
+    const traceId = trace.isSpanContextValid(rootSpanContext) ? rootSpanContext.traceId : null;
+    if (traceId) {
+      c.header("X-Gateway-Trace-Id", traceId);
+    }
     c.set("rootSpan", rootSpan);
     c.set("traceContext", traceContext);
     c.set("deferRootSpanEnd", false);
@@ -182,6 +216,10 @@ export function createGatewayApp(deps: GatewayAppDependencies): Hono<{
         message: err instanceof Error ? err.message : String(err),
       });
       throw err;
+    }
+
+    if (traceId && c.res && !c.res.headers.has("X-Gateway-Trace-Id")) {
+      c.res.headers.set("X-Gateway-Trace-Id", traceId);
     }
 
     if (!c.get("deferRootSpanEnd")) {

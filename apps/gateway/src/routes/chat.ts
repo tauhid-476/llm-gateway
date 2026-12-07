@@ -522,6 +522,8 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
               [ATTR_GEN_AI_USAGE_OUTPUT_TOKENS]: cachedCompletionTokens,
             });
 
+            const cachedProvider = cached.provider ?? firstSupportedTarget.provider;
+
             if (cached.kind === "stream") {
               const replayStream = createReplaySseStream(cached.rawSse);
               logRequest({
@@ -545,6 +547,8 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
                 Connection: "keep-alive",
                 "X-Accel-Buffering": "no",
                 "X-Gateway-Cache": "HIT",
+                "X-Gateway-Provider": cachedProvider,
+                "X-Gateway-Fallback-Count": "0",
               });
             }
 
@@ -564,6 +568,8 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
               errorCode: null,
             });
             c.header("X-Gateway-Cache", "HIT");
+            c.header("X-Gateway-Provider", cachedProvider);
+            c.header("X-Gateway-Fallback-Count", "0");
             return c.json(cached.body, cached.status as never);
           }
 
@@ -652,6 +658,7 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
           });
           c.header("Retry-After", String(admission.retryAfterSeconds));
           c.header("X-Gateway-Cache", "MISS");
+          c.header("X-Gateway-Fallback-Count", "0");
           return c.json(
             openAiError(
               formatRateLimitMessage(admission.reason, admission.retryAfterSeconds),
@@ -907,6 +914,12 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
         : attemptParentContext;
 
       const attemptPassthroughHeaders = new Headers(passthroughHeaders);
+      if (isFallbackHop && previousFailedProvider === "mock") {
+        // When a primary mock target fails under simulated fault headers, let fallback hops execute cleanly.
+        attemptPassthroughHeaders.delete("x-mock-status");
+        attemptPassthroughHeaders.delete("x-mock-retry-after");
+        attemptPassthroughHeaders.delete("x-mock-error-message");
+      }
       config.telemetry?.tracing.injectHeaders(upstreamContext, attemptPassthroughHeaders);
 
       const remainingOverallMs = Math.max(1, requestDeadlineMs - Date.now());
@@ -1005,6 +1018,8 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
                         kind: "stream",
                         status: result.status,
                         rawSse,
+                        provider: target.provider,
+                        model: target.model,
                         cachedAt: new Date().toISOString(),
                       });
                     } catch (err) {
@@ -1192,6 +1207,8 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
               kind: "json",
               status: result.status,
               body: result.body,
+              provider: target.provider,
+              model: target.model,
               cachedAt: new Date().toISOString(),
             });
           } catch (err) {
@@ -1482,6 +1499,7 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
         c.header("Retry-After", lastError.retryAfter);
       }
       c.header("X-Gateway-Cache", "MISS");
+      c.header("X-Gateway-Fallback-Count", String(fallbackCount));
       return c.json(lastError.toOpenAiError(), lastError.status as never);
     }
 
@@ -1504,6 +1522,7 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
       });
       c.header("Retry-After", String(lastCircuitRejection.retryAfterSeconds));
       c.header("X-Gateway-Cache", "MISS");
+      c.header("X-Gateway-Fallback-Count", String(fallbackCount));
       return c.json(
         openAiError(
           `Upstream providers for model alias '${resolved.alias}' are temporarily unavailable (circuit breaker open)`,
@@ -1532,6 +1551,7 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
         errorCode: "upstream_timeout",
       });
       c.header("X-Gateway-Cache", "MISS");
+      c.header("X-Gateway-Fallback-Count", String(fallbackCount));
       return c.json(
         openAiError("Upstream request timed out", "server_error", "upstream_timeout"),
         504,
@@ -1555,6 +1575,7 @@ export function createChatCompletionsHandler(config: ChatRouteConfig) {
       errorCode: "upstream_unavailable",
     });
     c.header("X-Gateway-Cache", "MISS");
+    c.header("X-Gateway-Fallback-Count", String(fallbackCount));
     return c.json(
       openAiError(
         sanitizeSecretStrings("No upstream providers available for request", secrets),

@@ -11,6 +11,8 @@ export interface CachedJsonCompletionEntry {
   kind: "json";
   status: number;
   body: OpenAiChatCompletionResponse;
+  provider?: string;
+  model?: string;
   cachedAt: string;
 }
 
@@ -18,6 +20,8 @@ export interface CachedStreamCompletionEntry {
   kind: "stream";
   status: number;
   rawSse: string;
+  provider?: string;
+  model?: string;
   cachedAt: string;
 }
 

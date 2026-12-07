@@ -3,20 +3,11 @@
 import * as React from "react";
 import {
   ActivityIcon,
-  ExternalLinkIcon,
   GitForkIcon,
   KeyRoundIcon,
-  LogOutIcon,
-  MoonIcon,
-  RefreshCwIcon,
-  ShieldCheckIcon,
-  SunIcon,
 } from "lucide-react";
-import { useTheme } from "next-themes";
 import { toast } from "sonner";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import {
   Card,
   CardContent,
@@ -25,7 +16,6 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
-import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import type {
   ModelAliasPolicyItem,
@@ -33,6 +23,7 @@ import type {
   ProviderStatusItem,
   VirtualKeyItem,
 } from "@/lib/types";
+import { AdminHeader } from "./admin-header";
 import { LoginGate } from "./login-gate";
 import { ObservabilityPanel } from "./observability-panel";
 import { PoliciesPanel } from "./policies-panel";
@@ -42,8 +33,6 @@ interface AdminConsoleProps {
   initialAuthenticated: boolean;
   observabilityLinks: ObservabilityLinks;
 }
-
-const emptySubscribe = () => () => {};
 
 interface LoadedAdminPayload {
   keys: VirtualKeyItem[];
@@ -116,13 +105,6 @@ export function AdminConsole({
   initialAuthenticated,
   observabilityLinks,
 }: AdminConsoleProps) {
-  const { resolvedTheme, setTheme } = useTheme();
-  const mounted = React.useSyncExternalStore(
-    emptySubscribe,
-    () => true,
-    () => false,
-  );
-
   const [authenticated, setAuthenticated] = React.useState(initialAuthenticated);
   const [keys, setKeys] = React.useState<VirtualKeyItem[]>([]);
   const [policies, setPolicies] = React.useState<ModelAliasPolicyItem[]>([]);
@@ -216,64 +198,13 @@ export function AdminConsole({
 
   return (
     <div className="min-h-svh bg-background text-foreground">
-      <header className="border-b bg-card">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-6 py-4">
-          <div className="flex items-center gap-3">
-            <ShieldCheckIcon className="size-5 text-primary" />
-            <div className="flex flex-col">
-              <div className="flex items-center gap-2">
-                <h1 className="text-base font-semibold tracking-tight">
-                  LLM Gateway Admin
-                </h1>
-                <Badge variant="secondary">Control Plane</Badge>
-              </div>
-              <p className="text-xs text-muted-foreground">
-                Virtual keys, rate-limit budgets, routing policies, and Grafana observability
-              </p>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <Button variant="outline" size="sm" asChild>
-              <a
-                href={observabilityLinks.grafanaDashboardUrl}
-                target="_blank"
-                rel="noreferrer"
-              >
-                Open Grafana
-                <ExternalLinkIcon data-icon="inline-end" />
-              </a>
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => void refreshData()}
-              disabled={refreshing}
-            >
-              {refreshing ? (
-                <Spinner data-icon="inline-start" />
-              ) : (
-                <RefreshCwIcon data-icon="inline-start" />
-              )}
-              Refresh
-            </Button>
-            <Button
-              variant="outline"
-              size="icon-sm"
-              aria-label="Toggle color theme"
-              onClick={() =>
-                setTheme(resolvedTheme === "dark" ? "light" : "dark")
-              }
-            >
-              {mounted && resolvedTheme === "dark" ? <SunIcon /> : <MoonIcon />}
-            </Button>
-            <Button variant="ghost" size="sm" onClick={() => void handleSignOut()}>
-              <LogOutIcon data-icon="inline-start" />
-              Sign Out
-            </Button>
-          </div>
-        </div>
-      </header>
+      <AdminHeader
+        activeNav="console"
+        observabilityLinks={observabilityLinks}
+        onRefresh={() => void refreshData()}
+        refreshing={refreshing}
+        onSignOut={() => void handleSignOut()}
+      />
 
       <main className="mx-auto flex max-w-7xl flex-col gap-6 px-6 py-6">
         {loadError ? (
